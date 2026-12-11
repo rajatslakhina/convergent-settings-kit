@@ -93,7 +93,7 @@ import ConvergentSettings
 let installID: NodeID = loadOrCreateInstallID()      // your helper
 let store = UbiquitousShardStore()
 let engine = SettingsSyncEngine(node: installID, store: store)
-let changes = store.externalChanges()                // subscribe first, so nothing is missed
+let changes = store.externalChanges()                // subscribe first (once per store), so nothing is missed
 
 // At launch: flag local changes for upload (the system decides when data actually moves),
 // then read this install's shard and everyone else's.
@@ -170,7 +170,7 @@ The `events` are the telemetry a team needs in production:
 - **Retirement is safe only for deletions planned from a current view.**
   - There is no compare-and-delete in the store. The real exposure runs from the reader's last view refresh until its delete reaches the server. A shard rewritten inside that window can be deleted.
   - The engine narrows this window in two ways. It retires only when the store reports its view as current, and it re-reads each victim just before deleting it.
-  - `SimulatedKeyValueCloud` knows when a view is current. `UbiquitousShardStore` cannot know, so it uses a heuristic. It reports a current view only within 60 seconds (on a monotonic clock) of a server-change or initial-sync notification delivered through its `externalChanges()` stream, and never after an account change until the next such notification. A store that cannot vouch for its view never retires.
+  - `SimulatedKeyValueCloud` knows when a view is current. `UbiquitousShardStore` cannot know, so it uses a heuristic. It reports a current view only within 60 seconds (on a monotonic clock) of a server-change or initial-sync notification delivered through its `externalChanges()` stream, and never after an account change until the next such notification. Call `externalChanges()` once per store; ordering of the freshness signal is guaranteed only within one stream. A store that cannot vouch for its view never retires.
   - If a rewritten shard is deleted, its owner still holds the data in memory and rewrites it on its next `pull()` and `push()`. The data is lost only if the owner is killed before then.
 - **Account changes have narrow windows.**
   - `resetForAccountChange()` makes an in-flight pull discard what it read and stop retiring. A `pull()` or `load()` that starts afterwards waits for any push in flight.
@@ -203,8 +203,8 @@ The `events` are the telemetry a team needs in production:
 
 ## Verification
 
-- **Build:** `swift build -Xswiftc -warnings-as-errors` is clean after `rm -rf .build`, at commit `c6e424d`. Later commits change only comments and this README.
-- **Tests:** `swift test` runs 91 XCTest tests. They passed on 20 consecutive runs and under Thread Sanitizer at commit `c6e424d`, on macOS 27.2.1 with Xcode 27.2 (Swift 6.4.2). Later commits change only comments and this README.
+- **Build:** `swift build -Xswiftc -warnings-as-errors` is clean after `rm -rf .build`, at commit `f141de6`. Later commits change only this README.
+- **Tests:** `swift test` runs 93 XCTest tests. They passed on 20 consecutive runs and under Thread Sanitizer at commit `f141de6`, on macOS 27.2.1 with Xcode 27.2 (Swift 6.4.2). Later commits change only this README.
 - **The merge laws are tested on generated inputs, and the checker is tested against broken merges.** Each real join is checked on 2,000 generated triples. Separate tests feed the same checker a deliberately broken merge (a register that keeps itself on a tie, a counter that sums, a set that prefers the left side, a kind conflict that favours the receiver) and require it to fail.
 - **Convergence is checked against an oracle built from the operation log.**
   - The oracle knows only the operations: the latest register write by timestamp, the sum of counter deltas, and the latest add or remove per element.
@@ -214,7 +214,7 @@ The `events` are the telemetry a team needs in production:
   - On 1,000 generated shard sets, every device plans retirement from the same view with its own clock. The join of what remains must equal the join of what was there.
   - Two broken plans must fail the same check, including the rule v1.0.0 shipped with.
   - Engine tests cover a reader whose view is behind the server, a victim rewritten between plan and delete, and an account change during retirement.
-- **Mutation check.** `scripts/mutation-test.py` applies 48 mutants, one at a time, to load-bearing code. Each mutant must compile, and the suite must fail for every one. It prints the commit and toolchain it ran on. The last local run, at commit `c6e424d` on `main`, killed 48 of 48. The v3.0.5 release notes give the result at that tag. The CI job that runs it on every push to `main` and on every pull request is linked below.
+- **Mutation check.** `scripts/mutation-test.py` applies 50 mutants, one at a time, to load-bearing code. Each mutant must compile, and the suite must fail for every one. It prints the commit and toolchain it ran on. The last local run, at commit `f141de6` on `main`, killed 50 of 50. The v3.0.8 release notes give the same result. The CI job that runs it on every push to `main` and on every pull request is linked below.
 - **CI** (`.github/workflows/ci.yml`, [Actions](../../actions)) runs three jobs on `macos-26`: build and test with warnings as errors, the mutation check, and `xcodebuild` for `generic/platform=iOS Simulator`.
 
 ## Requirements
@@ -222,7 +222,7 @@ The `events` are the telemetry a team needs in production:
 iOS 17 or later, macOS 14 or later. The manifest declares swift-tools-version 6.0, but the package has only been built and tested with Swift 6.4.2 (Xcode 27.2), plus the default Xcode on GitHub's `macos-26` runner. The CI log's *Toolchain* step shows which one that is.
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/convergent-settings-kit.git", from: "3.0.7")
+.package(url: "https://github.com/rajatslakhina/convergent-settings-kit.git", from: "3.0.8")
 ```
 
 ## License
