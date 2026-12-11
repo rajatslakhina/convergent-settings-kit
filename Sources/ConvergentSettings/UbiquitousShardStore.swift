@@ -91,8 +91,9 @@ public actor UbiquitousShardStore: ShardStore {
     /// `.quotaViolation` as a signal to inspect `SyncReport.push` and shrink the app's other keys;
     /// call
     /// `SettingsSyncEngine.resetForAccountChange()` and then `sync()` on `.accountChange`, so the
-    /// previous account's settings are not carried into the new account, except in the narrow
-    /// windows the README lists under *Honest limits*.
+    /// previous account's settings are not carried into the new account, except in the windows
+    /// the README lists under *Honest limits*, including pushes that complete before the app
+    /// handles `.accountChange`.
     public nonisolated func externalChanges() -> AsyncStream<ExternalChange> {
         AsyncStream { continuation in
             // Notifications go through one ordered internal stream and one consumer task, so the

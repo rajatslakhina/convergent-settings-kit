@@ -258,6 +258,20 @@ final class EngineConvergenceTests: XCTestCase {
         XCTAssertEqual(again.events, [], "an override is reported once, not on every pull")
     }
 
+    func testAKindConflictIsReportedOnTheDeviceThatHeldTheField() async throws {
+        let fleet = try await Fleet(["A", "B"]).loaded()
+        let field = fieldKey("layout")
+        try await fleet.engine("A").set(.text("list"), for: field)
+        _ = try await fleet.engine("A").push()
+        try await fleet.engine("B").insert("grid", into: field)  // a newer app version: a set
+        _ = try await fleet.engine("B").push()
+        await fleet.cloud.sync(device: "A")
+        let report = try await fleet.engine("A").pull()
+        XCTAssertEqual(report.events, [.kindConflict(field: field, winner: .set)])
+        let again = try await fleet.engine("A").pull()
+        XCTAssertEqual(again.events, [], "reported once, not on every pull")
+    }
+
     func testAClockFarAheadIsReported() async throws {
         let fleet = try await Fleet(["A", "B"]).loaded()
         try fleet.clock("B").advance(by: 3_600_000)

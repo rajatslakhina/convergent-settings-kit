@@ -96,6 +96,8 @@ MUTANTS = [
      "iCloud adapter: freshness window inverted"),
     ("SettingsSyncEngine.swift", "        await waitForWriter()\n        guard !ownKeyLoaded else { return }",
      "        guard !ownKeyLoaded else { return }", "a load reads a write that is being withdrawn"),
+    ("SettingsSyncEngine.swift", "events.append(.kindConflict(field: field, winner: now.kind))", "break",
+     "kind conflicts are never reported"),
     ("SettingsSyncEngine.swift", "LWWRegister(value: value.normalized, stamp: stamp)", "LWWRegister(value: value, stamp: stamp)",
      "text is not normalised"),
     ("SettingsSyncEngine.swift", "guard ownKeyLoaded else { throw .notLoaded }", "",

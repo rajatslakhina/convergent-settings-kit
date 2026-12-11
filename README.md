@@ -156,7 +156,10 @@ The `events` are the telemetry a team needs in production:
   - It throws `quotaExceeded` or `keyLimitExceeded` without writing.
   - `UbiquitousShardStore` sizes keys that are not `Data` by an estimate, because Apple does not document how it counts.
   - Several devices growing at once can together pass the limit before any of them sees it.
-- **The `UbiquitousShardStore` adapter has not been run against a real iCloud account.** It is compiled in CI. All behavioural tests and the demo use `SimulatedKeyValueCloud`, an in-process model of per-key last-writer-wins with offline devices.
+- **The `UbiquitousShardStore` adapter has not been run against a real iCloud account.**
+  - It is compiled in CI.
+  - Its freshness signal (notification wiring and order, the 60-second monotonic window, and the reset on an account change) is unit-tested without touching iCloud data.
+  - All other behavioural tests, and the demo, use `SimulatedKeyValueCloud`, an in-process model of per-key last-writer-wins with offline devices.
 - **Edits live in memory until pushed.**
   - The store's on-device copy is the durable record. An edit made and not pushed before the app is killed is lost.
   - Edits throw `notLoaded` until the engine has read its own key.
@@ -174,6 +177,7 @@ The `events` are the telemetry a team needs in production:
   - A delete issued just before the switch can still land in the new account.
   - If the new account already held this install's key from an earlier session, the push's own write replaced it before the withdrawal, so that shard is gone.
   - After the switch, `UbiquitousShardStore` reports no current view, and so allows no retirement, until the next download notification.
+  - The engine learns of a switch only when the app calls `resetForAccountChange()`. A push that completes after iCloud has switched accounts, but before that call, writes the previous account's settings into the new account under this install's key, and nothing withdraws it. That includes an edit's push, `sync()` and a heartbeat. Apps that must never mix accounts should compare `FileManager.default.ubiquityIdentityToken` with the token they last saw before each push, or watch `NSUbiquityIdentityDidChange`, and reset first.
 - **App versions must coordinate.**
   - Once a newer version turns a register into a set (a higher kind), an older version's `set` on that key throws `kindMismatch`.
   - A new `SettingValue` or `FieldState` case must come with a `formatVersion` bump. Without one, older versions see the shard as corrupt: they leave it alone, but they don't merge it.
@@ -195,7 +199,7 @@ The `events` are the telemetry a team needs in production:
 ## Verification
 
 - **Build:** `swift build -Xswiftc -warnings-as-errors` is clean after `rm -rf .build`.
-- **Tests:** `swift test` runs 89 XCTest tests. They passed on 20 consecutive runs and under Thread Sanitizer, on macOS 27.2.1 with Xcode 27.2 (Swift 6.4.2).
+- **Tests:** `swift test` runs 91 XCTest tests. They passed on 20 consecutive runs and under Thread Sanitizer, on macOS 27.2.1 with Xcode 27.2 (Swift 6.4.2).
 - **The merge laws are tested on generated inputs, and the checker is tested against broken merges.** Each real join is checked on 2,000 generated triples. Separate tests feed the same checker a deliberately broken merge (a register that keeps itself on a tie, a counter that sums, a set that prefers the left side, a kind conflict that favours the receiver) and require it to fail.
 - **Convergence is checked against an oracle built from the operation log.**
   - The oracle knows only the operations: the latest register write by timestamp, the sum of counter deltas, and the latest add or remove per element.
@@ -205,7 +209,7 @@ The `events` are the telemetry a team needs in production:
   - On 1,000 generated shard sets, every device plans retirement from the same view with its own clock. The join of what remains must equal the join of what was there.
   - Two broken plans must fail the same check, including the rule v1.0.0 shipped with.
   - Engine tests cover a reader whose view is behind the server, a victim rewritten between plan and delete, and an account change during retirement.
-- **Mutation check.** `scripts/mutation-test.py` applies 47 mutants, one at a time, to load-bearing code. Each mutant must compile, and the suite must fail for every one. It prints the commit and toolchain it ran on. The last local run killed 47 of 47 (see the v3.0.5 release notes). The CI job that runs it on every push to `main` and on every pull request is linked below.
+- **Mutation check.** `scripts/mutation-test.py` applies 48 mutants, one at a time, to load-bearing code. Each mutant must compile, and the suite must fail for every one. It prints the commit and toolchain it ran on. The last local run, at commit LASTCOMMIT on `main`, killed MUTRESULT. The v3.0.5 release notes give the result at that tag. The CI job that runs it on every push to `main` and on every pull request is linked below.
 - **CI** (`.github/workflows/ci.yml`, [Actions](../../actions)) runs three jobs on `macos-26`: build and test with warnings as errors, the mutation check, and `xcodebuild` for `generic/platform=iOS Simulator`.
 
 ## Requirements

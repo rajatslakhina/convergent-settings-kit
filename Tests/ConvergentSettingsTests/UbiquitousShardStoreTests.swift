@@ -55,6 +55,29 @@ final class UbiquitousFreshnessTests: XCTestCase {
         XCTAssertTrue(afterDownload)
     }
 
+    func testBackToBackNotificationsAreRecordedAndDeliveredInArrivalOrder() async throws {
+        let store = UbiquitousShardStore(freshnessWindow: .seconds(60), now: { ContinuousClock.now })
+        let stream = store.externalChanges()
+        var iterator = stream.makeAsyncIterator()
+        let center = NotificationCenter.default
+        let name = NSUbiquitousKeyValueStore.didChangeExternallyNotification
+        let object = NSUbiquitousKeyValueStore.default
+        for round in 0..<200 {
+            // Posted together, before the app reads either: a per-notification task could
+            // record or deliver them out of order.
+            center.post(name: name, object: object,
+                        userInfo: [NSUbiquitousKeyValueStoreChangeReasonKey: NSUbiquitousKeyValueStoreServerChange])
+            center.post(name: name, object: object,
+                        userInfo: [NSUbiquitousKeyValueStoreChangeReasonKey: NSUbiquitousKeyValueStoreAccountChange])
+            let first = await iterator.next()
+            let second = await iterator.next()
+            XCTAssertEqual(first?.reason, .serverChange, "round \(round)")
+            XCTAssertEqual(second?.reason, .accountChange, "round \(round)")
+            let current = await store.viewIsCurrent()
+            XCTAssertFalse(current, "round \(round): the account change arrived last")
+        }
+    }
+
     func testEachNotificationUpdatesTheSignalBeforeTheAppSeesIt() async throws {
         let store = UbiquitousShardStore(freshnessWindow: .seconds(60), now: { ContinuousClock.now })
         let stream = store.externalChanges()

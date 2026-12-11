@@ -126,7 +126,8 @@ public enum PushOutcome: Sendable, Equatable {
     case written(bytes: Int)
     /// The store already holds this device's current state.
     case unchanged
-    /// The account changed while the write was in flight. The write was taken back if a read
-    /// just before the delete showed the key still held it.
+    /// The account changed during this push. If it had already written, the write was taken back
+    /// if a read just before the delete showed the key still held it; otherwise nothing was
+    /// written.
     case withdrawnAfterAccountChange
 }
