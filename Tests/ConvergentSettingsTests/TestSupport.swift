@@ -1,0 +1,239 @@
+import Foundation
+import XCTest
+@testable import ConvergentSettings
+
+func nodeID(_ raw: String, file: StaticString = #filePath, line: UInt = #line) -> NodeID {
+    XCTAssertTrue(NodeID.isValid(raw), "fixture node id \(raw) is invalid", file: file, line: line)
+    return NodeID(trusted: raw)
+}
+
+func fieldKey(_ raw: String, file: StaticString = #filePath, line: UInt = #line) -> FieldKey {
+    XCTAssertTrue(FieldKey.isValid(raw), "fixture field key \(raw) is invalid", file: file, line: line)
+    return FieldKey(trusted: raw)
+}
+
+/// Deterministic generator so every randomized test is reproducible from its seed.
+struct SplitMix64: RandomNumberGenerator {
+    private var state: UInt64
+
+    init(seed: UInt64) { state = seed }
+
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
+    }
+}
+
+/// A wall clock the test controls. `NSLock` keeps it safe to read from the engine's actor.
+final class ManualClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var millis: Int64
+
+    init(_ millis: Int64) { self.millis = millis }
+
+    var now: Int64 {
+        lock.lock(); defer { lock.unlock() }
+        return millis
+    }
+
+    func set(_ value: Int64) {
+        lock.lock(); defer { lock.unlock() }
+        millis = value
+    }
+
+    func advance(by delta: Int64) {
+        lock.lock(); defer { lock.unlock() }
+        millis = Saturating.add(millis, delta)
+    }
+
+    var closure: @Sendable () -> Int64 { { [self] in self.now } }
+}
+
+/// Small domains on purpose: equal timestamps, shared nodes and overlapping keys are where
+/// broken merges show themselves.
+enum Gen {
+    static let nodes = ["A", "B", "C"].map { NodeID(trusted: $0) }
+    static let keys = ["f1", "f2", "f3"].map { FieldKey(trusted: $0) }
+
+    static func pick<T>(_ items: [T], _ rng: inout SplitMix64) -> T {
+        guard let item = items.randomElement(using: &rng) else {
+            preconditionFailure("Gen.pick needs a non-empty array; every call site passes a literal")
+        }
+        return item
+    }
+
+    static func stamp(_ rng: inout SplitMix64) -> HLCTimestamp {
+        HLCTimestamp(wallMillis: Int64.random(in: 0...3, using: &rng),
+                     counter: UInt32.random(in: 0...2, using: &rng),
+                     node: pick(nodes, &rng))
+    }
+
+    static func value(_ rng: inout SplitMix64) -> SettingValue {
+        switch Int.random(in: 0...2, using: &rng) {
+        case 0: return .bool(Bool.random(using: &rng))
+        case 1: return .integer(Int64.random(in: 0...2, using: &rng))
+        default: return .text(pick(["x", "y"], &rng))
+        }
+    }
+
+    static func register(_ rng: inout SplitMix64) -> LWWRegister {
+        LWWRegister(value: value(&rng), stamp: stamp(&rng))
+    }
+
+    static func counter(_ rng: inout SplitMix64) -> PNCounter {
+        var tallies: [NodeID: PNCounter.Tally] = [:]
+        for node in nodes where Bool.random(using: &rng) {
+            tallies[node] = PNCounter.Tally(increments: UInt64.random(in: 0...3, using: &rng),
+                                            decrements: UInt64.random(in: 0...3, using: &rng))
+        }
+        return PNCounter(tallies: tallies)
+    }
+
+    static func elementSet(_ rng: inout SplitMix64) -> LWWElementSet {
+        var elements: [String: LWWElementSet.Marks] = [:]
+        for element in ["a", "b", "c"] where Bool.random(using: &rng) {
+            elements[element] = LWWElementSet.Marks(
+                added: Bool.random(using: &rng) ? stamp(&rng) : nil,
+                removed: Bool.random(using: &rng) ? stamp(&rng) : nil)
+        }
+        return LWWElementSet(elements: elements)
+    }
+
+    static func field(_ rng: inout SplitMix64) -> FieldState {
+        switch Int.random(in: 0...2, using: &rng) {
+        case 0: return .register(register(&rng))
+        case 1: return .counter(counter(&rng))
+        default: return .set(elementSet(&rng))
+        }
+    }
+
+    static func state(_ rng: inout SplitMix64) -> SettingsState {
+        var fields: [FieldKey: FieldState] = [:]
+        for key in keys where Bool.random(using: &rng) {
+            fields[key] = field(&rng)
+        }
+        return SettingsState(fields: fields)
+    }
+
+    static func triples<S>(_ count: Int, seed: UInt64, _ make: (inout SplitMix64) -> S) -> [(S, S, S)] {
+        var rng = SplitMix64(seed: seed)
+        return (0..<count).map { _ in (make(&rng), make(&rng), make(&rng)) }
+    }
+}
+
+/// Checks the three semilattice laws and names every one that fails.
+enum LawChecker {
+    static func violations<S: Equatable>(_ samples: [(S, S, S)], join: (S, S) -> S) -> Set<String> {
+        var failed = Set<String>()
+        for (a, b, c) in samples {
+            if join(a, b) != join(b, a) { failed.insert("commutativity") }
+            if join(join(a, b), c) != join(a, join(b, c)) { failed.insert("associativity") }
+            if join(a, a) != a { failed.insert("idempotence") }
+        }
+        return failed
+    }
+}
+
+/// `true` when every element contains the one before it.
+func isMonotone(_ states: [SettingsState]) -> Bool {
+    zip(states, states.dropFirst()).allSatisfy { earlier, later in later.dominates(earlier) }
+}
+
+/// A store that records every state this node writes to its own key, and yields inside
+/// `setData` so other tasks get to run while a write is "in flight".
+actor RecordingStore: ShardStore {
+    private let inner: SimulatedDeviceStore
+    private let ownKey: String
+    private(set) var writtenStates: [SettingsState] = []
+
+    init(inner: SimulatedDeviceStore, owner: NodeID) {
+        self.inner = inner
+        ownKey = ShardCodec.key(for: owner)
+    }
+
+    func data(forKey key: String) async -> Data? { await inner.data(forKey: key) }
+
+    func setData(_ data: Data, forKey key: String) async {
+        await Task.yield()
+        await Task.yield()
+        if key == ownKey, case let .shard(envelope) = ShardCodec.decode(data, key: key) {
+            writtenStates.append(envelope.state)
+        }
+        await inner.setData(data, forKey: key)
+    }
+
+    func removeValue(forKey key: String) async { await inner.removeValue(forKey: key) }
+
+    func allKeys() async -> [String] { await inner.allKeys() }
+}
+
+/// A store whose next `setData` blocks until the test opens the gate.
+actor GatedStore: ShardStore {
+    private let inner: SimulatedDeviceStore
+    private var waiting: CheckedContinuation<Void, Never>?
+    private(set) var hasBlockedWrite = false
+
+    init(inner: SimulatedDeviceStore) { self.inner = inner }
+
+    func data(forKey key: String) async -> Data? { await inner.data(forKey: key) }
+
+    func setData(_ data: Data, forKey key: String) async {
+        await inner.setData(data, forKey: key)
+        // Suspend *after* the write landed: this models an account switch that happens while
+        // the engine is still awaiting the store call that already wrote.
+        await withCheckedContinuation { continuation in
+            waiting = continuation
+            hasBlockedWrite = true
+        }
+    }
+
+    func open() {
+        waiting?.resume()
+        waiting = nil
+    }
+
+    func removeValue(forKey key: String) async { await inner.removeValue(forKey: key) }
+
+    func allKeys() async -> [String] { await inner.allKeys() }
+}
+
+/// A store whose `allKeys` blocks until the test opens the gate.
+actor GatedReadStore: ShardStore {
+    private let inner: SimulatedDeviceStore
+    private var waiting: CheckedContinuation<Void, Never>?
+    private(set) var hasBlockedRead = false
+
+    init(inner: SimulatedDeviceStore) { self.inner = inner }
+
+    func data(forKey key: String) async -> Data? { await inner.data(forKey: key) }
+
+    func setData(_ data: Data, forKey key: String) async { await inner.setData(data, forKey: key) }
+
+    func removeValue(forKey key: String) async { await inner.removeValue(forKey: key) }
+
+    func allKeys() async -> [String] {
+        let keys = await inner.allKeys()
+        await withCheckedContinuation { continuation in
+            waiting = continuation
+            hasBlockedRead = true
+        }
+        return keys
+    }
+
+    func open() {
+        waiting?.resume()
+        waiting = nil
+    }
+}
+
+/// Polls `condition` with yields; fails the test instead of hanging.
+func waitUntil(_ condition: @Sendable () async -> Bool, file: StaticString = #filePath, line: UInt = #line) async {
+    for _ in 0..<10_000 {
+        if await condition() { return }
+        await Task.yield()
+    }
+    XCTFail("condition never became true", file: file, line: line)
+}

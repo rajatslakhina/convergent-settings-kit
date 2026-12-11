@@ -1,0 +1,105 @@
+import Foundation
+
+/// Storage limits the engine enforces before every write.
+public struct QuotaPolicy: Sendable, Equatable {
+    /// Total bytes the store allows, counting every key's name and value.
+    public let maxTotalBytes: Int
+    /// Total number of keys the store allows.
+    public let maxKeys: Int
+    /// Bytes kept free for the app's other keys and for growth between pulls.
+    public let reservedBytes: Int
+
+    /// Apple documents a 1 MB total and a 1,024-key limit for iCloud key-value storage. This
+    /// policy treats 1 MB as 1,048,576 bytes of key names plus values and reserves 64 KiB.
+    public static let iCloudKeyValueStore = QuotaPolicy(maxTotalBytes: 1_048_576, maxKeys: 1024, reservedBytes: 65_536)
+
+    /// Negative inputs are clamped to zero.
+    public init(maxTotalBytes: Int, maxKeys: Int, reservedBytes: Int) {
+        self.maxTotalBytes = max(0, maxTotalBytes)
+        self.maxKeys = max(0, maxKeys)
+        self.reservedBytes = max(0, reservedBytes)
+    }
+
+    /// Bytes a write may bring the store up to. Both operands are non-negative, so the
+    /// subtraction cannot overflow.
+    public var usableBytes: Int { max(0, maxTotalBytes - reservedBytes) }
+}
+
+/// Tunables for one engine.
+public struct SyncPolicy: Sendable, Equatable {
+    public let quota: QuotaPolicy
+    /// A shard whose writer has not written for this long becomes a retirement candidate. It is
+    /// only retired if another live shard already contains everything it holds.
+    public let staleAfterMillis: Int64
+    /// A remote timestamp more than this far ahead of the local clock is reported as `clockSkew`.
+    public let maxForwardSkewMillis: Int64
+
+    public static let `default` = SyncPolicy(
+        quota: .iCloudKeyValueStore,
+        staleAfterMillis: 30 * 24 * 60 * 60 * 1000,
+        maxForwardSkewMillis: 5 * 60 * 1000
+    )
+
+    /// Negative durations are clamped to zero.
+    public init(quota: QuotaPolicy, staleAfterMillis: Int64, maxForwardSkewMillis: Int64) {
+        self.quota = quota
+        self.staleAfterMillis = max(0, staleAfterMillis)
+        self.maxForwardSkewMillis = max(0, maxForwardSkewMillis)
+    }
+}
+
+public enum SyncError: Error, Equatable, Sendable {
+    /// Set elements must be 1...64 UTF-8 bytes.
+    case invalidElement(String)
+    /// The field already holds a different kind of state on this device.
+    case kindMismatch(field: FieldKey, existing: FieldState.Kind, attempted: FieldState.Kind)
+    /// Writing this shard would take the store past `QuotaPolicy.usableBytes`. Nothing was written.
+    case quotaExceeded(projectedBytes: Int, limitBytes: Int)
+    /// Writing this shard would take the store past `QuotaPolicy.maxKeys`. Nothing was written.
+    case keyLimitExceeded(projectedKeys: Int, limitKeys: Int)
+    case encodingFailed
+}
+
+/// What a pull observed. These are the engine's telemetry: forward them to your logging.
+public enum SyncEvent: Sendable, Equatable {
+    /// A value this device was showing was replaced by a merge. `by` is the install whose write
+    /// won; it is normally another install, but can be this one when its own shard holds a newer
+    /// value than its memory (for example after its wall clock was set back).
+    case overridden(field: FieldKey, previous: SettingValue, current: SettingValue, by: NodeID)
+    /// Two app versions declared `field` as different kinds; the higher kind won everywhere.
+    case kindConflict(field: FieldKey, winner: FieldState.Kind)
+    /// Merged state carries a timestamp from `node` this far ahead of the local wall clock.
+    /// Reported on every pull until real time catches up.
+    case clockSkew(node: NodeID, aheadByMillis: Int64)
+    /// A shard key whose contents this version cannot merge. It is left in place, untouched.
+    case unreadableShard(key: String, reason: UnreadableReason)
+    /// A stale shard was deleted because a live shard already contained all of it.
+    case retiredShard(node: NodeID, dominatedBy: NodeID)
+
+    public enum UnreadableReason: Sendable, Equatable {
+        case newerFormat(Int)
+        case corrupt
+    }
+}
+
+public struct PullReport: Sendable, Equatable {
+    /// Shards decoded and merged.
+    public let shardsMerged: Int
+    /// Whether the local state changed.
+    public let changed: Bool
+    public let events: [SyncEvent]
+    /// `true` if `resetForAccountChange()` ran while this pull was reading; its results were
+    /// discarded rather than merged into the new account's state.
+    public let abandoned: Bool
+}
+
+public enum PushOutcome: Sendable, Equatable {
+    /// The shard was written; `bytes` counts the key name plus the encoded value.
+    case written(bytes: Int)
+    /// The store already holds this device's current state.
+    case unchanged
+    /// Another push was already writing; it will pick up the current state before it returns.
+    case coalesced
+    /// The account changed while the write was in flight; the write was withdrawn.
+    case withdrawnAfterAccountChange
+}
