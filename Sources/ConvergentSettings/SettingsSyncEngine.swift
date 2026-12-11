@@ -19,8 +19,9 @@ import Foundation
 ///    victim, so deletions cannot form a cycle. Engines rewrite their own shard once it is half
 ///    way to stale, so installs in use stay fresh.
 ///
-/// Actor reentrancy: every `await` in this type is a store call. Settings changes made while a
-/// call is suspended (edits, other pulls) are never overwritten, because remote data is always
+/// Actor reentrancy: every `await` in this type is either a store call or a wait for the push in
+/// flight; after each one the code re-checks `writeInFlight` or `generation`. Settings changes
+/// made while a call is suspended (edits, other pulls) are never overwritten, because remote data is always
 /// *joined into* the current `state` rather than assigned over a snapshot taken before the await.
 /// Bookkeeping (what the engine believes its own key holds, other keys' sizes) may be refreshed
 /// from a read that a concurrent write has since overtaken; the effect is a redundant write. A

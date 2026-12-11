@@ -88,8 +88,9 @@ Hybrid logical clock timestamps make the register order respect causality. Once 
 ```swift
 import ConvergentSettings
 
-// Once per install, kept somewhere a backup restore does NOT copy to another device:
-// for example a Keychain item with kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly.
+// Once per install: NodeID.makeRandom() on first launch, kept somewhere a backup restore does
+// NOT copy to another device, e.g. a Keychain item with kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly.
+let installID: NodeID = loadOrCreateInstallID()      // your helper
 let store = UbiquitousShardStore()
 let engine = SettingsSyncEngine(node: installID, store: store)
 let changes = store.externalChanges()                // subscribe first, so nothing is missed
@@ -194,17 +195,17 @@ The `events` are the telemetry a team needs in production:
 ## Verification
 
 - **Build:** `swift build -Xswiftc -warnings-as-errors` is clean after `rm -rf .build`.
-- **Tests:** `swift test` runs 89 XCTest tests. They passed on 20 consecutive runs and under Thread Sanitizer, on macOS 27.2 with Xcode 27.2 (Swift 6.4.2).
+- **Tests:** `swift test` runs 89 XCTest tests. They passed on 20 consecutive runs and under Thread Sanitizer, on macOS 27.2.1 with Xcode 27.2 (Swift 6.4.2).
 - **The merge laws are tested on generated inputs, and the checker is tested against broken merges.** Each real join is checked on 2,000 generated triples. Separate tests feed the same checker a deliberately broken merge (a register that keeps itself on a tie, a counter that sums, a set that prefers the left side, a kind conflict that favours the receiver) and require it to fail.
 - **Convergence is checked against an oracle built from the operation log.**
   - The oracle knows only the operations: the latest register write by timestamp, the sum of counter deltas, and the latest add or remove per element.
-  - The test runs 60 seeded random histories. They include per-device clocks up to a minute apart, offline periods, partial syncs, view refreshes without a pull, overlapping pull and push, app relaunches, and 31-day clock jumps that trigger retirement.
+  - The test runs 60 seeded random histories. They include per-device clocks up to two minutes apart, offline periods, partial syncs, view refreshes without a pull, overlapping pull and push, app relaunches, and 31-day clock jumps that trigger retirement.
   - Every device must end with the oracle's values and with identical state.
 - **Retirement is checked for information loss.**
   - On 1,000 generated shard sets, every device plans retirement from the same view with its own clock. The join of what remains must equal the join of what was there.
   - Two broken plans must fail the same check, including the rule v1.0.0 shipped with.
   - Engine tests cover a reader whose view is behind the server, a victim rewritten between plan and delete, and an account change during retirement.
-- **Mutation check.** `scripts/mutation-test.py` applies 46 mutants, one at a time, to load-bearing code. Each mutant must compile, and the suite must fail for every one. It prints the commit and toolchain it ran on. The last local run killed 46 of 46 (see the v3.0.4 release notes). The CI job that runs it on every push to `main` and on every pull request is linked below.
+- **Mutation check.** `scripts/mutation-test.py` applies 47 mutants, one at a time, to load-bearing code. Each mutant must compile, and the suite must fail for every one. It prints the commit and toolchain it ran on. The last local run killed 47 of 47 (see the v3.0.5 release notes). The CI job that runs it on every push to `main` and on every pull request is linked below.
 - **CI** (`.github/workflows/ci.yml`, [Actions](../../actions)) runs three jobs on `macos-26`: build and test with warnings as errors, the mutation check, and `xcodebuild` for `generic/platform=iOS Simulator`.
 
 ## Requirements
@@ -212,7 +213,7 @@ The `events` are the telemetry a team needs in production:
 iOS 17 or later, macOS 14 or later. The manifest declares swift-tools-version 6.0, but the package has only been built and tested with Swift 6.4.2 (Xcode 27.2), plus the default Xcode on GitHub's `macos-26` runner. The CI log's *Toolchain* step shows which one that is.
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/convergent-settings-kit.git", from: "3.0.4")
+.package(url: "https://github.com/rajatslakhina/convergent-settings-kit.git", from: "3.0.5")
 ```
 
 ## License

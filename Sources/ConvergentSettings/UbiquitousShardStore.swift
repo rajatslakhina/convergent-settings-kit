@@ -41,8 +41,6 @@ public actor UbiquitousShardStore: ShardStore {
         return now() - lastDownload <= freshnessWindow
     }
 
-
-
     public func data(forKey key: String) -> Data? {
         kvs.data(forKey: key)
     }

@@ -88,6 +88,8 @@ MUTANTS = [
      "        let startGeneration = generation", "a pull reads a write that is being withdrawn"),
     ("SettingsSyncEngine.swift", "        state = .empty\n        cloudOwnState = nil\n", "        state = .empty\n",
      "account change keeps the belief that the old shard is stored"),
+    ("UbiquitousShardStore.swift", "                    await record(change)\n", "",
+     "iCloud adapter: notifications never update the freshness signal"),
     ("UbiquitousShardStore.swift", "case .accountChange: lastDownload = nil", "case .accountChange: break",
      "iCloud adapter: an account change keeps the view current"),
     ("UbiquitousShardStore.swift", "return now() - lastDownload <= freshnessWindow", "return now() - lastDownload >= freshnessWindow",

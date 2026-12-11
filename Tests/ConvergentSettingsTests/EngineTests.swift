@@ -106,7 +106,7 @@ final class EngineConvergenceTests: XCTestCase {
 
     /// The oracle is built from the operation log alone (latest register write by timestamp,
     /// sum of counter deltas, latest add/remove per element), not from the engines' states.
-    /// Histories include per-device clocks up to a minute apart, offline periods, partial syncs,
+    /// Histories include per-device clocks up to two minutes apart, offline periods, partial syncs,
     /// view refreshes without a pull, overlapping pull/push, engine restarts (a new engine on the
     /// same install) and 31-day clock jumps that trigger retirement.
     func testRandomHistoriesConvergeToTheOracleBuiltFromTheOperationLog() async throws {
@@ -119,7 +119,7 @@ final class EngineConvergenceTests: XCTestCase {
         for seed in UInt64(0)..<60 {
             let cloud = SimulatedKeyValueCloud()
             var rng = SplitMix64(seed: seed)
-            // Each device has its own clock, up to a minute apart.
+            // Each device has its own clock, up to two minutes apart.
             let clocks = Dictionary(uniqueKeysWithValues: names.map {
                 ($0, ManualClock(1_000_000 + Int64.random(in: -60_000...60_000, using: &rng)))
             })

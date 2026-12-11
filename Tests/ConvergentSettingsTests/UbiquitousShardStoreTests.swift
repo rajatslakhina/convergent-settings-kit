@@ -55,24 +55,27 @@ final class UbiquitousFreshnessTests: XCTestCase {
         XCTAssertTrue(afterDownload)
     }
 
-    func testNotificationsAreRecordedInArrivalOrderBeforeTheAppSeesThem() async throws {
+    func testEachNotificationUpdatesTheSignalBeforeTheAppSeesIt() async throws {
         let store = UbiquitousShardStore(freshnessWindow: .seconds(60), now: { ContinuousClock.now })
         let stream = store.externalChanges()
+        var iterator = stream.makeAsyncIterator()
         let center = NotificationCenter.default
         let name = NSUbiquitousKeyValueStore.didChangeExternallyNotification
         let object = NSUbiquitousKeyValueStore.default
+
         center.post(name: name, object: object,
                     userInfo: [NSUbiquitousKeyValueStoreChangeReasonKey: NSUbiquitousKeyValueStoreServerChange])
+        let first = await iterator.next()
+        XCTAssertEqual(first?.reason, .serverChange)
+        let afterDownload = await store.viewIsCurrent()
+        XCTAssertTrue(afterDownload, "a download notification makes the view current before the app sees it")
+
         center.post(name: name, object: object,
                     userInfo: [NSUbiquitousKeyValueStoreChangeReasonKey: NSUbiquitousKeyValueStoreAccountChange])
-        var received: [ExternalChange.Reason] = []
-        for await change in stream {
-            received.append(change.reason)
-            if received.count == 2 { break }
-        }
-        XCTAssertEqual(received, [.serverChange, .accountChange])
+        let second = await iterator.next()
+        XCTAssertEqual(second?.reason, .accountChange)
         let afterSwitch = await store.viewIsCurrent()
-        XCTAssertFalse(afterSwitch, "the account change came last, so the view is not current")
+        XCTAssertFalse(afterSwitch, "an account change clears it before the app sees it")
     }
 }
 #endif
