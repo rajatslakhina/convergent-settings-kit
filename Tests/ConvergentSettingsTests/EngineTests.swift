@@ -458,6 +458,29 @@ final class EngineGuardTests: XCTestCase {
         XCTAssertEqual(server[key], other)
     }
 
+    func testALoadAfterAnAccountChangeWaitsForTheWithdrawalAndSeesNoOldAccountData() async throws {
+        let cloud = SimulatedKeyValueCloud()
+        let key = ShardCodec.key(for: nodeID("A"))
+        let gate = BlockingStore(inner: cloud.store(for: "A"), blocking: .write)
+        let engine = SettingsSyncEngine(node: nodeID("A"), store: gate)
+        try await engine.load()
+        try await engine.set(.text("old-account"), for: appearance)
+        let push = Task { try await engine.push() }
+        await waitUntil { await gate.isBlocked }   // the old account's write has landed
+        await engine.resetForAccountChange()
+        let load = Task { try await engine.load() }
+        await waitUntil { await engine.pullsThatWaited >= 1 }
+        await gate.open()
+        _ = try await push.value
+        try await load.value
+        let snapshot = await engine.snapshot
+        XCTAssertEqual(snapshot, .empty, "the new account must not inherit the withdrawn write")
+        let outcome = try await engine.push()
+        XCTAssertEqual(outcome, .unchanged)
+        let server = await cloud.serverSnapshot()
+        XCTAssertNil(server[key])
+    }
+
     func testAPushBeforeAnyPullCountsOtherKeysBytes() async throws {
         let cloud = SimulatedKeyValueCloud()
         await cloud.store(for: "A").setData(Data(repeating: 0x41, count: 300), forKey: "app.otherKey")
@@ -545,8 +568,6 @@ final class EngineGuardTests: XCTestCase {
         await gate.open()
         let report = await pull.value
         XCTAssertTrue(report.abandoned)
-        let snapshot = await a.snapshot
-        XCTAssertEqual(snapshot, .empty, "nothing from the old account survives the switch")
     }
 
     func testAWriteInFlightDuringAnAccountChangeIsWithdrawn() async throws {

@@ -80,7 +80,7 @@ final class UbiquitousFreshnessTests: XCTestCase {
 #if canImport(Darwin)
 /// Guards against the protocol extension's defaults silently becoming the adapter's witnesses.
 final class UbiquitousWitnessTests: XCTestCase {
-    func testTheEngineSeesTheAdaptersOwnFreshnessSignal() async {
+    func testCallsThroughShardStoreReachTheAdaptersFreshnessSignal() async {
         let store = UbiquitousShardStore(freshnessWindow: .seconds(60), now: { ContinuousClock.now })
         await store.record(ExternalChange(reason: .serverChange, changedKeys: []))
         let existential: any ShardStore = store

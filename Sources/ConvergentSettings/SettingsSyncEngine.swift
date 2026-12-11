@@ -46,7 +46,7 @@ public actor SettingsSyncEngine {
     private var otherKeyBytes: [String: Int]?
     private var writeInFlight = false
     private var writeWaiters: [CheckedContinuation<Void, Never>] = []
-    /// How many pushes and pulls have waited behind a push (for tests).
+    /// How many pushes, and how many pulls or loads, have waited behind a push (for tests).
     private(set) var pushesThatWaited = 0
     private(set) var pullsThatWaited = 0
     /// Bumped by `resetForAccountChange()`; in-flight work compares it after every await.
@@ -316,6 +316,8 @@ public actor SettingsSyncEngine {
     /// will neither merge nor overwrite, and `accountChanged` if `resetForAccountChange()` ran
     /// while it was reading.
     public func load() async throws(SyncError) {
+        // Like pull(): never read a write that an in-flight push is about to withdraw.
+        await waitForWriter()
         guard !ownKeyLoaded else { return }
         let startGeneration = generation
         try await loadOwnShard()
@@ -351,7 +353,9 @@ public actor SettingsSyncEngine {
     /// Call when the iCloud account changes, then `sync()`. Drops all local state so the previous
     /// account's settings are never written into the new account. Work already in flight notices
     /// the change after its next await: a pull discards what it read and stops retiring, a push
-    /// deletes the key it just wrote, and `load()` throws `accountChanged`.
+    /// deletes the key it just wrote if a read just before the delete still shows that write (not
+    /// atomic; see the README's *Honest limits*), and `load()` throws `accountChanged`. A `load()`
+    /// or `pull()` started after the reset waits for any push in flight first.
     public func resetForAccountChange() {
         generation = Saturating.add(generation, 1)
         state = .empty
