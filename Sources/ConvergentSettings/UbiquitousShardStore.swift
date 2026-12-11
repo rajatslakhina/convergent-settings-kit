@@ -10,26 +10,35 @@ import Foundation
 public actor UbiquitousShardStore: ShardStore {
     private let kvs: NSUbiquitousKeyValueStore
     /// When the last `.serverChange` or `.initialSync` notification arrived through
-    /// `externalChanges()`.
-    private var lastDownload: Date?
+    /// `externalChanges()`, on a monotonic clock that ignores changes to the wall clock.
+    private var lastDownload: ContinuousClock.Instant?
     /// How long after such a notification the view is treated as current.
-    private let freshnessWindow: TimeInterval
+    private let freshnessWindow: Duration
+    private let now: @Sendable () -> ContinuousClock.Instant
 
     /// `freshnessWindow`: how long after a download notification `viewIsCurrent()` returns
-    /// `true`. Negative values are treated as zero.
-    public init(freshnessWindow: TimeInterval = 60) {
-        kvs = NSUbiquitousKeyValueStore.default
-        self.freshnessWindow = max(0, freshnessWindow)
+    /// `true`, measured on a monotonic clock. Negative values are treated as zero.
+    public init(freshnessWindow: Duration = .seconds(60)) {
+        self.init(freshnessWindow: freshnessWindow, now: { ContinuousClock.now })
     }
 
+    init(freshnessWindow: Duration, now: @escaping @Sendable () -> ContinuousClock.Instant) {
+        kvs = NSUbiquitousKeyValueStore.default
+        self.freshnessWindow = max(.zero, freshnessWindow)
+        self.now = now
+    }
+
+    /// Declared `async` so it, not the protocol extension's default, is the witness for
+    /// `ShardStore.viewIsCurrent()`.
+    ///
     /// A heuristic, because iCloud exposes no "your copy is current" signal: `true` only within
     /// `freshnessWindow` of a `.serverChange` or `.initialSync` notification delivered through
     /// this store's `externalChanges()` stream, and never after an `.accountChange` until the next
     /// such notification. Retirement therefore runs only right after the system has downloaded
     /// changes, and never on a device that has not heard from iCloud.
-    public func viewIsCurrent() -> Bool {
+    public func viewIsCurrent() async -> Bool {
         guard let lastDownload else { return false }
-        return Date().timeIntervalSince(lastDownload) <= freshnessWindow
+        return now() - lastDownload <= freshnessWindow
     }
 
 
@@ -53,7 +62,7 @@ public actor UbiquitousShardStore: ShardStore {
     /// Sizes every key, whatever its value type: `Data` and strings by their byte count, other
     /// property-list values by their binary property-list encoding. Apple does not document how
     /// it counts toward the quota, so this is an estimate.
-    public func entrySizes() -> [String: Int] {
+    public func entrySizes() async -> [String: Int] {
         var sizes: [String: Int] = [:]
         for (key, value) in kvs.dictionaryRepresentation {
             let valueBytes: Int
@@ -116,9 +125,9 @@ public actor UbiquitousShardStore: ShardStore {
 
     /// A download makes the view current; an account change makes it unknown until the next
     /// download notification.
-    private func record(_ change: ExternalChange) {
+    func record(_ change: ExternalChange) {
         switch change.reason {
-        case .serverChange, .initialSync: lastDownload = Date()
+        case .serverChange, .initialSync: lastDownload = now()
         case .accountChange: lastDownload = nil
         case .quotaViolation, .unknown: break
         }

@@ -389,12 +389,15 @@ final class EngineGuardTests: XCTestCase {
             XCTAssertEqual(error, .notLoaded)
         }
         // Simulate the new account holding nothing under this install's key.
-        await fleet.cloud.store(for: "A").removeValue(forKey: ShardCodec.key(for: nodeID("A")))
+        let key = ShardCodec.key(for: nodeID("A"))
+        await fleet.cloud.store(for: "A").removeValue(forKey: key)
         try await engine.load()
-        try await engine.set(.bool(false), for: appearance)
-        guard case .written = try await engine.push() else {
-            return XCTFail("after a reset the engine must not believe its old shard is still stored")
-        }
+        // Nothing to write: an engine that still believed its old shard was stored would write
+        // an empty shard here.
+        let outcome = try await engine.push()
+        XCTAssertEqual(outcome, .unchanged)
+        let server = await fleet.cloud.serverSnapshot()
+        XCTAssertNil(server[key])
     }
 
     func testAPushWhoseLoadSpansAnAccountChangeIsWithdrawnAndWritesNothing() async throws {
@@ -428,7 +431,7 @@ final class EngineGuardTests: XCTestCase {
         await waitUntil { await gate.isBlocked }   // the old account's write has landed
         await engine.resetForAccountChange()
         let pull = Task { await engine.pull() }    // the app's sync() after the switch
-        try? await Task.sleep(nanoseconds: 20_000_000)
+        await waitUntil { await engine.pullsThatWaited >= 1 }
         await gate.open()
         _ = try await push.value
         _ = await pull.value
@@ -542,7 +545,8 @@ final class EngineGuardTests: XCTestCase {
         await gate.open()
         let report = await pull.value
         XCTAssertTrue(report.abandoned)
-        XCTAssertEqual(report.events, [])
+        let snapshot = await a.snapshot
+        XCTAssertEqual(snapshot, .empty, "nothing from the old account survives the switch")
     }
 
     func testAWriteInFlightDuringAnAccountChangeIsWithdrawn() async throws {

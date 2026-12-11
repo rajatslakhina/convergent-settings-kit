@@ -56,7 +56,7 @@ This library answers each one in code, and the tests check each answer.
 2. **Shards hold the full state, and they only grow.** A shard is the install's whole merged state, not a delta.
    - A new engine must `load()` (or `pull()`) its own key before it accepts edits, so an app relaunch never writes less than its shard already held.
    - `push()` allows one write at a time. A push that finds another in flight waits for it, then writes whatever is still missing, so its outcome and any error are its own.
-   - A test runs 60 concurrent edit-and-push tasks and checks that every recorded write contains the one before it.
+   - A test holds one push in flight while 59 tasks edit and push, and checks that every recorded write contains the one before it.
 3. **Merge is a join.** Readers fold every shard with `joined(with:)`, which is commutative, associative and idempotent. Arrival order, duplicate reads and which device merges first cannot change the result.
 4. **Retire only what a fresh shard dominates, from a current view.**
    - A shard that has not been written for `staleAfterMillis` (30 days by default) may be deleted, but only if a *fresh* shard (written within that window) already contains all of it.
@@ -165,12 +165,14 @@ The `events` are the telemetry a team needs in production:
 - **Retirement is safe only for deletions planned from a current view.**
   - There is no compare-and-delete in the store. The real exposure runs from the reader's last view refresh until its delete reaches the server. A shard rewritten inside that window can be deleted.
   - The engine narrows this window in two ways. It retires only when the store reports its view as current, and it re-reads each victim just before deleting it.
-  - `SimulatedKeyValueCloud` knows when a view is current. `UbiquitousShardStore` cannot know, so it uses a heuristic. It reports a current view only within 60 seconds of a server-change or initial-sync notification delivered through its `externalChanges()` stream, and never after an account change until the next such notification. A store that cannot vouch for its view never retires.
+  - `SimulatedKeyValueCloud` knows when a view is current. `UbiquitousShardStore` cannot know, so it uses a heuristic. It reports a current view only within 60 seconds (on a monotonic clock) of a server-change or initial-sync notification delivered through its `externalChanges()` stream, and never after an account change until the next such notification. A store that cannot vouch for its view never retires.
   - If a rewritten shard is deleted, its owner still holds the data in memory and rewrites it on its next `pull()` and `push()`. The data is lost only if the owner is killed before then.
 - **Account changes have narrow windows.**
-  - `resetForAccountChange()` makes an in-flight pull discard what it read and stop retiring. It also makes an in-flight push delete the key it just wrote.
+  - `resetForAccountChange()` makes an in-flight pull discard what it read and stop retiring. A pull that starts afterwards waits for any push in flight.
+  - That push deletes the key it just wrote, if a read just before the delete still shows its write. The store has no compare-and-delete, so a download landing between that read and the delete can still be removed.
   - A delete issued just before the switch can still land in the new account.
-  - If the new account already held this install's key from an earlier session, the withdrawal removes it.
+  - If the new account already held this install's key from an earlier session, the push's own write replaced it before the withdrawal, so that shard is gone.
+  - After the switch, `UbiquitousShardStore` reports no current view, and so allows no retirement, until the next download notification.
 - **App versions must coordinate.**
   - Once a newer version turns a register into a set (a higher kind), an older version's `set` on that key throws `kindMismatch`.
   - A new `SettingValue` or `FieldState` case must come with a `formatVersion` bump. Without one, older versions see the shard as corrupt: they leave it alone, but they don't merge it.
@@ -191,7 +193,7 @@ The `events` are the telemetry a team needs in production:
 ## Verification
 
 - **Build:** `swift build -Xswiftc -warnings-as-errors` is clean after `rm -rf .build`.
-- **Tests:** `swift test` runs 83 XCTest tests. They passed on 20 consecutive runs and under Thread Sanitizer, on macOS 27.2 with Xcode 27.2 (Swift 6.4.2).
+- **Tests:** `swift test` runs 88 XCTest tests. They passed on 20 consecutive runs and under Thread Sanitizer, on macOS 27.2 with Xcode 27.2 (Swift 6.4.2).
 - **The merge laws are tested on generated inputs, and the checker is tested against broken merges.** Each real join is checked on 2,000 generated triples. Separate tests feed the same checker a deliberately broken merge (a register that keeps itself on a tie, a counter that sums, a set that prefers the left side, a kind conflict that favours the receiver) and require it to fail.
 - **Convergence is checked against an oracle built from the operation log.**
   - The oracle knows only the operations: the latest register write by timestamp, the sum of counter deltas, and the latest add or remove per element.
@@ -201,7 +203,7 @@ The `events` are the telemetry a team needs in production:
   - On 1,000 generated shard sets, every device plans retirement from the same view with its own clock. The join of what remains must equal the join of what was there.
   - Two broken plans must fail the same check, including the rule v1.0.0 shipped with.
   - Engine tests cover a reader whose view is behind the server, a victim rewritten between plan and delete, and an account change during retirement.
-- **Mutation check.** `scripts/mutation-test.py` applies 42 mutants, one at a time, to load-bearing code. Each mutant must compile, and the suite must fail for every one. It prints the commit and toolchain it ran on. The last local run killed 42 of 42 (see the v3.0.2 release notes). The CI job that runs it on every push to `main` and on every pull request is linked below.
+- **Mutation check.** `scripts/mutation-test.py` applies 45 mutants, one at a time, to load-bearing code. Each mutant must compile, and the suite must fail for every one. It prints the commit and toolchain it ran on. The last local run killed 45 of 45 (see the v3.0.3 release notes). The CI job that runs it on every push to `main` and on every pull request is linked below.
 - **CI** (`.github/workflows/ci.yml`, [Actions](../../actions)) runs three jobs on `macos-26`: build and test with warnings as errors, the mutation check, and `xcodebuild` for `generic/platform=iOS Simulator`.
 
 ## Requirements
@@ -209,7 +211,7 @@ The `events` are the telemetry a team needs in production:
 iOS 17 or later, macOS 14 or later. The manifest declares swift-tools-version 6.0, but the package has only been built and tested with Swift 6.4.2 (Xcode 27.2), plus the default Xcode on GitHub's `macos-26` runner. The CI log's *Toolchain* step shows which one that is.
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/convergent-settings-kit.git", from: "3.0.2")
+.package(url: "https://github.com/rajatslakhina/convergent-settings-kit.git", from: "3.0.3")
 ```
 
 ## License

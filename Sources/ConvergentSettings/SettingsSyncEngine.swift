@@ -46,8 +46,9 @@ public actor SettingsSyncEngine {
     private var otherKeyBytes: [String: Int]?
     private var writeInFlight = false
     private var writeWaiters: [CheckedContinuation<Void, Never>] = []
-    /// How many pushes have waited behind another push (for tests).
+    /// How many pushes and pulls have waited behind a push (for tests).
     private(set) var pushesThatWaited = 0
+    private(set) var pullsThatWaited = 0
     /// Bumped by `resetForAccountChange()`; in-flight work compares it after every await.
     private var generation = 0
 
@@ -302,6 +303,7 @@ public actor SettingsSyncEngine {
     /// Waits until no push is writing.
     private func waitForWriter() async {
         while writeInFlight {
+            pullsThatWaited = Saturating.add(pullsThatWaited, 1)
             await withCheckedContinuation { writeWaiters.append($0) }
         }
     }
