@@ -152,7 +152,7 @@ The `events` are the telemetry a team needs in production:
   - Each shard holds the full state, so the total is roughly (live installs) × (state size).
   - `PNCounter` keeps one tally per install that ever incremented. Retirement deletes keys but never compacts tallies.
 - **The quota check is a per-device projection.**
-  - Before writing, the engine adds up the key sizes it saw at its last `pull()` (or measures them itself if it has not pulled yet) and refuses a write that would pass `QuotaPolicy.usableBytes` (983,040 bytes by default, 1 MB minus a 64 KiB reserve) or the key limit.
+  - Before writing, the engine adds up the key sizes it saw at its last `pull()` (or measures them itself if it has not pulled since launch or since the last account change) and refuses a write that would pass `QuotaPolicy.usableBytes` (983,040 bytes by default, 1 MB minus a 64 KiB reserve) or the key limit.
   - It throws `quotaExceeded` or `keyLimitExceeded` without writing.
   - `UbiquitousShardStore` sizes keys that are not `Data` by an estimate, because Apple does not document how it counts.
   - Several devices growing at once can together pass the limit before any of them sees it.
@@ -214,7 +214,7 @@ The `events` are the telemetry a team needs in production:
   - On 1,000 generated shard sets, every device plans retirement from the same view with its own clock. The join of what remains must equal the join of what was there.
   - Two broken plans must fail the same check, including the rule v1.0.0 shipped with.
   - Engine tests cover a reader whose view is behind the server, a victim rewritten between plan and delete, and an account change during retirement.
-- **Mutation check.** `scripts/mutation-test.py` applies 50 mutants, one at a time, to load-bearing code. Each mutant must compile, and the suite must fail for every one. It prints the commit and toolchain it ran on. The last local run, at commit `f141de6` on `main`, killed 50 of 50. The v3.0.9 release notes give the same result. The CI job that runs it on every push to `main` and on every pull request is linked below.
+- **Mutation check.** `scripts/mutation-test.py` applies 50 mutants, one at a time, to load-bearing code. Each mutant must compile, and the suite must fail for every one. It prints the commit and toolchain it ran on. The last local run, at commit `f141de6` on `main`, killed 50 of 50. The v3.0.10 release notes give the same result. The CI job that runs it on every push to `main` and on every pull request is linked below.
 - **CI** (`.github/workflows/ci.yml`, [Actions](../../actions)) runs three jobs on `macos-26`: build and test with warnings as errors, the mutation check, and `xcodebuild` for `generic/platform=iOS Simulator`.
 
 ## Requirements
@@ -222,7 +222,7 @@ The `events` are the telemetry a team needs in production:
 iOS 17 or later, macOS 14 or later. The manifest declares swift-tools-version 6.0, but the package has only been built and tested with Swift 6.4.2 (Xcode 27.2), plus the default Xcode on GitHub's `macos-26` runner. The CI log's *Toolchain* step shows which one that is.
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/convergent-settings-kit.git", from: "3.0.9")
+.package(url: "https://github.com/rajatslakhina/convergent-settings-kit.git", from: "3.0.10")
 ```
 
 ## License

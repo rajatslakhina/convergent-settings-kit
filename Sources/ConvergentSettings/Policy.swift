@@ -84,7 +84,9 @@ public enum SyncError: Error, Equatable, Sendable {
 public enum SyncEvent: Sendable, Equatable {
     /// A value this device was showing was replaced by a merge. `by` is the install whose write
     /// won; it is normally another install, but can be this one when its own shard holds a newer
-    /// value than its memory (for example after its wall clock was set back).
+    /// value than its memory. That happens only if the engine loaded its own key as absent or
+    /// unreadable and the shard arrived later: for example a reinstall that kept its `NodeID` and
+    /// loaded before the first download, or a `NodeID` copied to a second device.
     case overridden(field: FieldKey, previous: SettingValue, current: SettingValue, by: NodeID)
     /// Two app versions declared `field` as different kinds; the higher kind won everywhere.
     case kindConflict(field: FieldKey, winner: FieldState.Kind)
