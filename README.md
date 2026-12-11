@@ -214,7 +214,7 @@ The `events` are the telemetry a team needs in production:
   - On 1,000 generated shard sets, every device plans retirement from the same view with its own clock. The join of what remains must equal the join of what was there.
   - Two broken plans must fail the same check, including the rule v1.0.0 shipped with.
   - Engine tests cover a reader whose view is behind the server, a victim rewritten between plan and delete, and an account change during retirement.
-- **Mutation check.** `scripts/mutation-test.py` applies 50 mutants, one at a time, to load-bearing code. Each mutant must compile, and the suite must fail for every one. It prints the commit and toolchain it ran on. The last local run, at commit `f141de6` on `main`, killed 50 of 50. The v3.0.10 release notes give the same result. The CI job that runs it on every push to `main` and on every pull request is linked below.
+- **Mutation check.** `scripts/mutation-test.py` applies 50 mutants, one at a time, to load-bearing code. Each mutant must compile, and the suite must fail for every one. It prints the commit and toolchain it ran on. The last local run, at commit `f141de6` on `main`, killed 50 of 50. The v3.0.11 release notes give the same result. The CI job that runs it on every push to `main` and on every pull request is linked below.
 - **CI** (`.github/workflows/ci.yml`, [Actions](../../actions)) runs three jobs on `macos-26`: build and test with warnings as errors, the mutation check, and `xcodebuild` for `generic/platform=iOS Simulator`.
 
 ## Requirements
@@ -222,7 +222,7 @@ The `events` are the telemetry a team needs in production:
 iOS 17 or later, macOS 14 or later. The manifest declares swift-tools-version 6.0, but the package has only been built and tested with Swift 6.4.2 (Xcode 27.2), plus the default Xcode on GitHub's `macos-26` runner. The CI log's *Toolchain* step shows which one that is.
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/convergent-settings-kit.git", from: "3.0.10")
+.package(url: "https://github.com/rajatslakhina/convergent-settings-kit.git", from: "3.0.11")
 ```
 
 ## License

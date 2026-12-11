@@ -83,10 +83,12 @@ public enum SyncError: Error, Equatable, Sendable {
 /// What a pull observed. These are the engine's telemetry: forward them to your logging.
 public enum SyncEvent: Sendable, Equatable {
     /// A value this device was showing was replaced by a merge. `by` is the install whose write
-    /// won; it is normally another install, but can be this one when its own shard holds a newer
-    /// value than its memory. That happens only if the engine loaded its own key as absent or
-    /// unreadable and the shard arrived later: for example a reinstall that kept its `NodeID` and
-    /// loaded before the first download, or a `NodeID` copied to a second device.
+    /// won. It is normally another install. It names this install when this install's own key
+    /// holds values that this engine did not see when it read the key. There are two ways: the
+    /// engine could not see them yet (it loaded the key as absent or unreadable, for example after
+    /// a reinstall that kept its `NodeID` and loaded before the first download), or
+    /// another device writes under the same `NodeID` (copied by a backup restore or a device
+    /// migration; see the README's *Honest limits*). A wall clock set back does not cause it.
     case overridden(field: FieldKey, previous: SettingValue, current: SettingValue, by: NodeID)
     /// Two app versions declared `field` as different kinds; the higher kind won everywhere.
     case kindConflict(field: FieldKey, winner: FieldState.Kind)
