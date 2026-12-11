@@ -142,12 +142,16 @@ func isMonotone(_ states: [SettingsState]) -> Bool {
     zip(states, states.dropFirst()).allSatisfy { earlier, later in later.dominates(earlier) }
 }
 
-/// A store that records every state this node writes to its own key, and yields inside
-/// `setData` so other tasks get to run while a write is "in flight".
+/// A store that records every state this node writes to its own key. Its first write blocks,
+/// after landing, until the test calls `open()`, so the test can pile up edits and pushes
+/// behind a write that is in flight.
 actor RecordingStore: ShardStore {
     private let inner: SimulatedDeviceStore
     private let ownKey: String
     private(set) var writtenStates: [SettingsState] = []
+    private var waiting: CheckedContinuation<Void, Never>?
+    private var hasBlocked = false
+    private(set) var isBlocked = false
 
     init(inner: SimulatedDeviceStore, owner: NodeID) {
         self.inner = inner
@@ -157,12 +161,21 @@ actor RecordingStore: ShardStore {
     func data(forKey key: String) async -> Data? { await inner.data(forKey: key) }
 
     func setData(_ data: Data, forKey key: String) async {
-        await Task.yield()
-        await Task.yield()
         if key == ownKey, case let .shard(envelope) = ShardCodec.decode(data, key: key) {
             writtenStates.append(envelope.state)
         }
         await inner.setData(data, forKey: key)
+        guard !hasBlocked else { return }
+        hasBlocked = true
+        await withCheckedContinuation { continuation in
+            waiting = continuation
+            isBlocked = true
+        }
+    }
+
+    func open() {
+        waiting?.resume()
+        waiting = nil
     }
 
     func removeValue(forKey key: String) async { await inner.removeValue(forKey: key) }
@@ -180,16 +193,21 @@ actor BlockingStore: ShardStore {
     private let blocked: Operation
     private var waiting: CheckedContinuation<Void, Never>?
     private var hasBlocked = false
+    private var armed: Bool
     private(set) var isBlocked = false
 
-    init(inner: SimulatedDeviceStore, blocking: Operation) {
+    /// `armed: false` lets operations through until `arm()` is called.
+    init(inner: SimulatedDeviceStore, blocking: Operation, armed: Bool = true) {
         self.inner = inner
         blocked = blocking
+        self.armed = armed
     }
 
-    /// Blocks the first matching operation only.
+    func arm() { armed = true }
+
+    /// Blocks the first matching operation after arming, only.
     private func gate(_ operation: Operation) async {
-        guard operation == blocked, !hasBlocked else { return }
+        guard armed, operation == blocked, !hasBlocked else { return }
         hasBlocked = true
         await withCheckedContinuation { continuation in
             waiting = continuation
@@ -227,13 +245,14 @@ actor BlockingStore: ShardStore {
     func viewIsCurrent() async -> Bool { await inner.viewIsCurrent() }
 }
 
-/// Returns a different (rewritten) value for `key` from the second read on, as if its owner
-/// rewrote it between a reader's plan and its delete.
+/// Once armed, returns `key`'s real value on the next read and a rewritten value on every read
+/// after that, as if its owner rewrote it between a reader's plan and its delete.
 actor RewrittenUnderneathStore: ShardStore {
     private let inner: SimulatedDeviceStore
     private let key: String
     private let rewritten: Data
-    private var reads = 0
+    private var armed = false
+    private var armedReads = 0
 
     init(inner: SimulatedDeviceStore, key: String, rewritten: Data) {
         self.inner = inner
@@ -241,23 +260,27 @@ actor RewrittenUnderneathStore: ShardStore {
         self.rewritten = rewritten
     }
 
+    func arm() { armed = true }
+
     func data(forKey key: String) async -> Data? {
-        guard key == self.key else { return await inner.data(forKey: key) }
-        reads += 1
-        return reads == 1 ? await inner.data(forKey: key) : rewritten
+        guard armed, key == self.key else { return await inner.data(forKey: key) }
+        armedReads += 1
+        return armedReads == 1 ? await inner.data(forKey: key) : rewritten
     }
 
     func setData(_ data: Data, forKey key: String) async { await inner.setData(data, forKey: key) }
     func removeValue(forKey key: String) async { await inner.removeValue(forKey: key) }
     func allKeys() async -> [String] { await inner.allKeys() }
     func viewIsCurrent() async -> Bool { await inner.viewIsCurrent() }
+    /// Forwarded, so sizing the store does not count as one of the armed reads.
+    func entrySizes() async -> [String: Int] { await inner.entrySizes() }
 }
 
-/// Polls `condition` with yields; fails the test instead of hanging.
+/// Polls `condition` every millisecond for up to 10 seconds; fails the test instead of hanging.
 func waitUntil(_ condition: @Sendable () async -> Bool, file: StaticString = #filePath, line: UInt = #line) async {
     for _ in 0..<10_000 {
         if await condition() { return }
-        await Task.yield()
+        try? await Task.sleep(nanoseconds: 1_000_000)
     }
     XCTFail("condition never became true", file: file, line: line)
 }

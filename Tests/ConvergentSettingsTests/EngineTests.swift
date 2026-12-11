@@ -435,10 +435,11 @@ final class EngineGuardTests: XCTestCase {
         try await c.set(.bool(true), for: appearance)
         _ = try await c.push()
         clock.advance(by: 31 * day)
-        let gate = BlockingStore(inner: cloud.store(for: "A"), blocking: .remove)
+        let gate = BlockingStore(inner: cloud.store(for: "A"), blocking: .remove, armed: false)
         let a = SettingsSyncEngine(node: nodeID("A"), store: gate, now: clock.closure)
         await cloud.sync(device: "A")
         _ = await a.sync()  // A's shard now dominates C's; no retirement yet (A's shard was absent)
+        await gate.arm()
         let pull = Task { await a.pull() }
         await waitUntil { await gate.isBlocked }
         await a.resetForAccountChange()
@@ -495,28 +496,37 @@ final class EngineGuardTests: XCTestCase {
         let counter = fieldKey("count")
         let tags = fieldKey("tags")
 
-        let outcomes = try await withThrowingTaskGroup(of: PushOutcome.self) { group in
-            for index in 0..<60 {
-                group.addTask {
-                    if index.isMultiple(of: 2) {
-                        try await engine.increment(counter)
-                    } else {
-                        try await engine.insert("t\(index)", into: tags)
+        // One push is in flight, blocked inside its write.
+        try await engine.increment(counter)
+        let first = Task { try await engine.push() }
+        await waitUntil { await recorder.isBlocked }
+
+        // 59 more tasks edit and push while that write is in flight.
+        let others = Task {
+            try await withThrowingTaskGroup(of: PushOutcome.self) { group in
+                for index in 1..<60 {
+                    group.addTask {
+                        if index.isMultiple(of: 2) {
+                            try await engine.increment(counter)
+                        } else {
+                            try await engine.insert("t\(index)", into: tags)
+                        }
+                        return try await engine.push()
                     }
-                    return try await engine.push()
                 }
+                var collected: [PushOutcome] = []
+                for try await outcome in group { collected.append(outcome) }
+                return collected
             }
-            var collected: [PushOutcome] = []
-            for try await outcome in group { collected.append(outcome) }
-            return collected
         }
-        _ = try await engine.push()
+        await waitUntil { await engine.pushesThatWaited >= 59 }
+        await recorder.open()
+        _ = try await first.value
+        let outcomes = try await others.value
+        XCTAssertEqual(outcomes.count, 59)
 
         let written = await recorder.writtenStates
-        XCTAssertGreaterThan(written.count, 1)
-        let waited = await engine.pushesThatWaited
-        XCTAssertGreaterThan(waited, 0, "pushes must actually have overlapped")
-        XCTAssertFalse(outcomes.isEmpty)
+        XCTAssertGreaterThanOrEqual(written.count, 2, "the in-flight push must write again for the waiting edits")
         XCTAssertTrue(isMonotone(written), "every write must contain the one before it")
         let final = await engine.snapshot
         XCTAssertEqual(written.last, final)
@@ -727,6 +737,7 @@ final class EngineGuardTests: XCTestCase {
         let store = RewrittenUnderneathStore(inner: cloud.store(for: "A"), key: cKey, rewritten: rewritten)
         let a = SettingsSyncEngine(node: nodeID("A"), store: store, now: clock.closure)
         _ = await a.sync()   // A's shard now dominates C's
+        await store.arm()    // the plan reads C's real shard; the re-read before deleting sees a rewrite
         let report = await a.pull()
         XCTAssertFalse(report.events.contains { if case .retiredShard = $0 { return true } else { return false } })
         let server = await cloud.serverSnapshot()

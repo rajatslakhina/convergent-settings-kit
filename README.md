@@ -135,7 +135,7 @@ The `events` are the telemetry a team needs in production:
   - Each shard holds the full state, so the total is roughly (live installs) × (state size).
   - `PNCounter` keeps one tally per install that ever incremented. Retirement deletes keys but never compacts tallies.
 - **The quota check is a per-device projection.**
-  - Before writing, the engine adds up the key sizes it saw at its last `pull()` and refuses a write that would pass `QuotaPolicy.usableBytes` (983,040 bytes by default, 1 MB minus a 64 KiB reserve) or the key limit.
+  - Before writing, the engine adds up the key sizes it saw at its last `pull()` (or measures them itself if it has not pulled yet) and refuses a write that would pass `QuotaPolicy.usableBytes` (983,040 bytes by default, 1 MB minus a 64 KiB reserve) or the key limit.
   - It throws `quotaExceeded` or `keyLimitExceeded` without writing.
   - `UbiquitousShardStore` sizes keys that are not `Data` by an estimate, because Apple does not document how it counts.
   - Several devices growing at once can together pass the limit before any of them sees it.
@@ -191,7 +191,7 @@ The `events` are the telemetry a team needs in production:
 Swift 6.0 tools, iOS 17 or later, macOS 14 or later.
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/convergent-settings-kit.git", from: "3.0.0")
+.package(url: "https://github.com/rajatslakhina/convergent-settings-kit.git", from: "3.0.1")
 ```
 
 ## License

@@ -244,11 +244,10 @@ public actor SettingsSyncEngine {
 
         if !ownKeyLoaded {
             try await loadOwnShard()
-            guard generation == startGeneration else { return .withdrawnAfterAccountChange }
         }
-        if otherKeyBytes == nil {
-            let sizes = await store.entrySizes()
-            guard generation == startGeneration else { return .withdrawnAfterAccountChange }
+        let sizes: [String: Int]? = otherKeyBytes == nil ? await store.entrySizes() : nil
+        guard generation == startGeneration else { return .withdrawnAfterAccountChange }
+        if let sizes {
             otherKeyBytes = sizes.filter { $0.key != ownKey }
         }
 
