@@ -116,7 +116,7 @@ The `events` are the telemetry a team needs in production:
 - `overridden(field:previous:current:by:)`: a value this device was showing was replaced by a newer write. It is reported once, not on every pull.
 - `kindConflict(field:winner:)`: two app versions declared one key as different kinds. The higher kind wins everywhere, so devices still converge. It is reported only on a device that already held the field.
 - `clockSkew(node:aheadByMillis:)`: merged state carries a timestamp from that install more than 5 minutes ahead of this device's clock.
-- `unreadableShard(key:reason:)`: a shard this version will not merge, because it is in a newer format, corrupt, or carries timestamps more than 24 hours in the future. It is left in place, and it is never merged or retired.
+- `unreadableShard(key:reason:)`: a shard this version will not merge, because it is in a newer format, corrupt, or (for another install's shard) carries timestamps more than 24 hours in the future. It is left in place, and it is never merged or retired.
 - `retiredShard(node:dominatedBy:)`: a stale install's key was deleted because a fresh shard already contained all of it.
 
 ## Trade-offs and rejected alternatives
