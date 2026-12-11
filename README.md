@@ -203,8 +203,8 @@ The `events` are the telemetry a team needs in production:
 
 ## Verification
 
-- **Build:** `swift build -Xswiftc -warnings-as-errors` is clean after `rm -rf .build`.
-- **Tests:** `swift test` runs 91 XCTest tests. They passed on 20 consecutive runs and under Thread Sanitizer, on macOS 27.2.1 with Xcode 27.2 (Swift 6.4.2).
+- **Build:** `swift build -Xswiftc -warnings-as-errors` is clean after `rm -rf .build`, at commit `c6e424d`. Later commits change only comments and this README.
+- **Tests:** `swift test` runs 91 XCTest tests. They passed on 20 consecutive runs and under Thread Sanitizer at commit `c6e424d`, on macOS 27.2.1 with Xcode 27.2 (Swift 6.4.2). Later commits change only comments and this README.
 - **The merge laws are tested on generated inputs, and the checker is tested against broken merges.** Each real join is checked on 2,000 generated triples. Separate tests feed the same checker a deliberately broken merge (a register that keeps itself on a tie, a counter that sums, a set that prefers the left side, a kind conflict that favours the receiver) and require it to fail.
 - **Convergence is checked against an oracle built from the operation log.**
   - The oracle knows only the operations: the latest register write by timestamp, the sum of counter deltas, and the latest add or remove per element.
@@ -222,7 +222,7 @@ The `events` are the telemetry a team needs in production:
 iOS 17 or later, macOS 14 or later. The manifest declares swift-tools-version 6.0, but the package has only been built and tested with Swift 6.4.2 (Xcode 27.2), plus the default Xcode on GitHub's `macos-26` runner. The CI log's *Toolchain* step shows which one that is.
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/convergent-settings-kit.git", from: "3.0.5")
+.package(url: "https://github.com/rajatslakhina/convergent-settings-kit.git", from: "3.0.6")
 ```
 
 ## License
