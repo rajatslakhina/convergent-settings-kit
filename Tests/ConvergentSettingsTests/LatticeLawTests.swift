@@ -95,6 +95,21 @@ final class CodecTests: XCTestCase {
         XCTAssertEqual(one, two)
     }
 
+    func testEncodedKeysAreSortedWhateverTheInsertionOrder() throws {
+        var fields: [FieldKey: FieldState] = [:]
+        fields.reserveCapacity(64)
+        let stamp = HLCTimestamp(wallMillis: 1, counter: 0, node: nodeID("A"))
+        for raw in ["zulu", "mike", "alpha", "kilo", "bravo"] {
+            fields[fieldKey(raw)] = .register(LWWRegister(value: .bool(true), stamp: stamp))
+        }
+        let data = try ShardCodec.encode(ShardEnvelope(node: nodeID("A"), writtenAtMillis: 1, state: SettingsState(fields: fields)))
+        let json = try XCTUnwrap(String(data: data, encoding: .utf8))
+        let positions = try ["alpha", "bravo", "kilo", "mike", "zulu"].map { name in
+            try XCTUnwrap(json.range(of: "\"\(name)\"")?.lowerBound)
+        }
+        XCTAssertEqual(positions, positions.sorted())
+    }
+
     func testRoundTripPreservesEveryKindOfField() throws {
         var rng = SplitMix64(seed: 42)
         for _ in 0..<200 {

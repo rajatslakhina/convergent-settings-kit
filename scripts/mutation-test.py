@@ -3,7 +3,8 @@
 to fail for every mutant. Run from the package root: python3 scripts/mutation-test.py
 
 Each mutant is applied to a scratch copy of the package, so the working tree is never modified.
-Exit status is non-zero if any mutant survives (the tests still pass against broken code).
+Each mutant must compile; a mutant that does not compile is reported as a setup error, not
+counted as killed. Exit status is non-zero if any mutant survives or fails to compile.
 """
 import os
 import shutil
@@ -30,24 +31,37 @@ MUTANTS = [
      "clock repeats timestamps within a millisecond"),
     ("Clock.swift", "            wallMillis = remote.wallMillis\n            counter = remote.counter\n", "",
      "clock ignores observed timestamps"),
-    ("SettingsSyncEngine.swift", "$0.node != candidate.node && $0.state.dominates(candidate.state)",
-     "$0.node != candidate.node", "retires stale shards that are not dominated"),
-    ("SettingsSyncEngine.swift", "let live = shards.filter { $0.node == owner || !isStale($0) }",
-     "let live = shards", "accepts a stale shard as dominator"),
+    ("SettingsSyncEngine.swift", "fresh.first(where: { $0.state.dominates(candidate.state) })",
+     "fresh.first(where: { _ in true })", "retires stale shards that are not dominated"),
+    ("SettingsSyncEngine.swift", "let fresh = shards.filter { !isStale($0) }",
+     "let fresh = shards", "accepts a stale shard as dominator"),
+    ("SettingsSyncEngine.swift", "where candidate.node != owner && isStale(candidate) {",
+     "where isStale(candidate) {", "may retire the owner's own shard"),
+    ("SettingsSyncEngine.swift", "Saturating.subtract(now, shard.writtenAtMillis) > staleAfterMillis",
+     "Saturating.subtract(now, shard.writtenAtMillis) < staleAfterMillis", "staleness test inverted"),
     ("SettingsSyncEngine.swift", "guard projectedBytes <= policy.quota.usableBytes else",
      "guard projectedBytes <= Int.max else", "byte quota not enforced"),
     ("SettingsSyncEngine.swift", "guard projectedKeys <= policy.quota.maxKeys else",
      "guard projectedKeys <= Int.max else", "key limit not enforced"),
     ("SettingsSyncEngine.swift", "        state = state.joined(with: remote)\n", "        state = remote\n",
      "pull replaces local state instead of joining"),
-    ("SettingsSyncEngine.swift", "if let cloudOwnState { return cloudOwnState != state }",
-     "if cloudOwnState != nil { return false }", "push never rewrites after the first write"),
+    ("SettingsSyncEngine.swift", "while heartbeatDue || cloudOwnState != state {", "while heartbeatDue {",
+     "push writes only heartbeats, never changes"),
+    ("SettingsSyncEngine.swift", "return Saturating.subtract(now(), writtenAt) > policy.staleAfterMillis / 2",
+     "return false", "no heartbeat: a quiet install's shard goes stale"),
     ("SettingsSyncEngine.swift", "                await store.removeValue(forKey: ownKey)\n                return .withdrawnAfterAccountChange",
      "                return .withdrawnAfterAccountChange", "in-flight write is not withdrawn on account change"),
-    ("SettingsSyncEngine.swift", "guard generation == startGeneration else { return Self.abandonedReport }", "",
-     "pull merges what it read from the previous account"),
+    ("SettingsSyncEngine.swift",
+     "        guard generation == startGeneration else { return Self.abandonedReport }\n\n        // No suspension",
+     "\n        // No suspension", "pull merges what it read from the previous account"),
     ("SettingsSyncEngine.swift", "guard !writeInFlight else { return .coalesced }", "",
      "writes are no longer serialised"),
+    ("SettingsSyncEngine.swift", "guard ownKeyLoaded else { throw .notLoaded }", "",
+     "edits accepted before the install's own shard is read"),
+    ("SettingsSyncEngine.swift", "            case let .shard(envelope):\n                state = state.joined(with: envelope.state)\n                if let latest",
+     "            case let .shard(envelope):\n                if let latest", "a relaunched engine ignores its own shard"),
+    ("SettingsSyncEngine.swift", "latest.wallMillis > horizon", "false",
+     "shards with far-future timestamps are merged"),
     ("SettingsSyncEngine.swift", "                      old.value != new.value {", "                      true {",
      "overrides reported even when the value did not change"),
     ("SettingsSyncEngine.swift", "wall > threshold ? .clockSkew", "wall > now ? .clockSkew",
@@ -56,14 +70,23 @@ MUTANTS = [
      "a shard may claim another node's identity"),
     ("ShardCodec.swift", "guard probe.formatVersion <= currentFormatVersion else", "guard true else",
      "newer formats are decoded as if current"),
+    ("ShardCodec.swift", "encoder.outputFormatting = [.sortedKeys]", "encoder.outputFormatting = []",
+     "encoding is no longer deterministic"),
+    ("Clock.swift", "        guard overflow else { return result }\n        return rhs > 0 ? .max : .min\n    }\n\n    static func subtract",
+     "        return result\n    }\n\n    static func subtract", "Int64 addition wraps instead of saturating"),
     ("ShardStore.swift", "        if online {\n            for write in state.pending {",
      "        if false {\n            for write in state.pending {",
      "simulator: coming online does not flush queued writes"),
 ]
 
 
+def builds(root: str) -> bool:
+    result = subprocess.run(["swift", "build", "--build-tests"], cwd=root, capture_output=True, text=True)
+    return result.returncode == 0
+
+
 def run_tests(root: str) -> bool:
-    result = subprocess.run(["swift", "test"], cwd=root, capture_output=True, text=True)
+    result = subprocess.run(["swift", "test", "--skip-build"], cwd=root, capture_output=True, text=True)
     return result.returncode == 0
 
 
@@ -73,7 +96,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as scratch:
         root = os.path.join(scratch, "pkg")
         shutil.copytree(here, root, ignore=shutil.ignore_patterns(".build", ".git", ".swiftpm"))
-        if not run_tests(root):
+        if not (builds(root) and run_tests(root)):
             print("baseline tests fail; fix them before mutating")
             return 2
         for index, (name, original, replacement, meaning) in enumerate(MUTANTS, start=1):
@@ -86,6 +109,13 @@ def main() -> int:
                 continue
             with open(path, "w") as handle:
                 handle.write(source.replace(original, replacement))
+            if not builds(root):
+                # A mutant that does not compile proves nothing about the tests.
+                with open(path, "w") as handle:
+                    handle.write(source)
+                print(f"[{index:02d}] SETUP ERROR: mutant does not compile: {meaning}")
+                survivors.append(meaning)
+                continue
             killed = not run_tests(root)
             with open(path, "w") as handle:
                 handle.write(source)

@@ -49,39 +49,54 @@ final class RetirementTests: XCTestCase {
                                                          staleAfterMillis: staleAfter), [])
     }
 
-    func testTheOwnersShardIsNeverRetiredButCountsAsLiveEvenWhenOld() {
+    func testAStaleOwnShardDoesNotCountAsADominator() {
         let now = 100 * day
         let mine = shard("B", writtenAt: now - 90 * day, counterState([("B", 1), ("C", 1)]))
         let old = shard("C", writtenAt: now - 40 * day, counterState([("C", 1)]))
-        let plan = SettingsSyncEngine.retirementPlan(shards: [mine, old], owner: nodeID("B"), now: now,
-                                                     staleAfterMillis: staleAfter)
-        XCTAssertEqual(plan, [.init(victim: nodeID("C"), dominator: nodeID("B"))])
+        XCTAssertEqual(SettingsSyncEngine.retirementPlan(shards: [mine, old], owner: nodeID("B"), now: now,
+                                                         staleAfterMillis: staleAfter), [])
+    }
+
+    func testTheOwnersShardIsNeverRetiredEvenWhenStaleAndDominated() {
+        let now = 100 * day
+        let mine = shard("B", writtenAt: now - 40 * day, counterState([("B", 1)]))
+        let fresh = shard("A", writtenAt: now - day, counterState([("A", 1), ("B", 1)]))
+        XCTAssertEqual(SettingsSyncEngine.retirementPlan(shards: [mine, fresh], owner: nodeID("B"), now: now,
+                                                         staleAfterMillis: staleAfter), [])
+        XCTAssertEqual(SettingsSyncEngine.retirementPlan(shards: [mine, fresh], owner: nodeID("A"), now: now,
+                                                         staleAfterMillis: staleAfter),
+                       [.init(victim: nodeID("B"), dominator: nodeID("A"))])
     }
 
     // MARK: Retirement never removes information from the store
 
-    private typealias Planner = ([ShardEnvelope], NodeID, Int64) -> [NodeID]
+    private typealias Planner = (_ shards: [ShardEnvelope], _ owner: NodeID, _ now: Int64) -> [NodeID]
 
-    /// Generates random shard sets, applies `planner`, and counts how often the join of what is
-    /// left is smaller than the join of what was there.
+    /// Generates random shard sets; then *every* install plans retirement from the same view,
+    /// each with its own clock offset (devices disagree about the time), and all planned
+    /// deletions are applied together. Counts how often the join of what is left is smaller
+    /// than the join of what was there.
     private func informationLosses(_ planner: Planner) -> Int {
         var losses = 0
         var rng = SplitMix64(seed: 2026)
-        let owner = nodeID("A")
         let now = 100 * day
         let candidates = ["A", "B", "C", "D", "E"].map { NodeID(trusted: $0) }
         for _ in 0..<1_000 {
             var shards: [ShardEnvelope] = []
             var accumulated = SettingsState.empty
             for node in candidates where Bool.random(using: &rng) {
-                // Shards often contain earlier ones, as real full-state shards do.
+                // Shards often contain earlier ones, and are often equal, as converged shards are.
                 let fresh = Gen.state(&rng)
-                let state = Bool.random(using: &rng) ? accumulated.joined(with: fresh) : fresh
+                let state = Bool.random(using: &rng) ? accumulated.joined(with: fresh) : accumulated
                 accumulated = accumulated.joined(with: state)
                 let age = Int64.random(in: 0...60, using: &rng) * day
                 shards.append(ShardEnvelope(node: node, writtenAtMillis: now - age, state: state))
             }
-            let victims = Set(planner(shards, owner, now))
+            var victims = Set<NodeID>()
+            for reader in shards {
+                let offset = Int64.random(in: -10...10, using: &rng) * day
+                victims.formUnion(planner(shards, reader.node, now + offset))
+            }
             let before = shards.reduce(SettingsState.empty) { $0.joined(with: $1.state) }
             let after = shards.filter { !victims.contains($0.node) }.reduce(SettingsState.empty) { $0.joined(with: $1.state) }
             if after != before { losses += 1 }
@@ -89,7 +104,7 @@ final class RetirementTests: XCTestCase {
         return losses
     }
 
-    func testTheRealRetirementPlanNeverLosesInformation() {
+    func testTheRealRetirementPlanNeverLosesInformationEvenWithEveryDevicePlanningAtOnce() {
         let staleAfter = self.staleAfter
         let losses = informationLosses { shards, owner, now in
             SettingsSyncEngine.retirementPlan(shards: shards, owner: owner, now: now, staleAfterMillis: staleAfter)
@@ -106,20 +121,37 @@ final class RetirementTests: XCTestCase {
         XCTAssertGreaterThan(losses, 0)
     }
 
-    func testTheInformationCheckCatchesAPlanThatAcceptsAStaleDominator() {
+    func testTheInformationCheckCatchesAPlanThatTrustsTheOwnersStaleShard() {
+        // The v1.0.0 rule: the owner's shard counted as a dominator whatever its age, so two
+        // devices with equal, quiet shards could retire each other from the same view.
         let staleAfter = self.staleAfter
-        // Lets two equal stale shards retire each other, deleting both.
         let losses = informationLosses { shards, owner, now in
-            shards.filter { candidate in
+            let live = shards.filter { $0.node == owner || now - $0.writtenAtMillis <= staleAfter }
+            return shards.filter { candidate in
                 candidate.node != owner && now - candidate.writtenAtMillis > staleAfter
-                    && shards.contains { $0.node != candidate.node && $0.state.dominates(candidate.state) }
+                    && live.contains { $0.node != candidate.node && $0.state.dominates(candidate.state) }
             }.map(\.node)
         }
         XCTAssertGreaterThan(losses, 0)
     }
 
+    func testTwoQuietDevicesPullingTheSameViewKeepBothShards() async throws {
+        let fleet = try await Fleet(["P", "Q"]).loaded()
+        try await fleet.engine("P").set(.bool(true), for: fieldKey("appearance"))
+        try await fleet.syncAll()  // P and Q now hold equal shards
+        for name in fleet.names { try fleet.clock(name).advance(by: 31 * day) }
+        // Both pull from the same view before either pushes again.
+        for name in fleet.names { await fleet.cloud.sync(device: name) }
+        let p = try await fleet.engine("P").pull()
+        let q = try await fleet.engine("Q").pull()
+        XCTAssertTrue((p.events + q.events).allSatisfy { if case .retiredShard = $0 { return false } else { return true } })
+        let server = await fleet.cloud.serverSnapshot()
+        XCTAssertNotNil(server[ShardCodec.key(for: nodeID("P"))])
+        XCTAssertNotNil(server[ShardCodec.key(for: nodeID("Q"))])
+    }
+
     func testAnEngineRetiresAnAbandonedInstallAndKeepsItsSettings() async throws {
-        let fleet = Fleet(["A", "C"])
+        let fleet = try await Fleet(["A", "C"]).loaded()
         let tags = fieldKey("tags")
         try await fleet.engine("C").insert("from-C", into: tags)
         try await fleet.syncAll()  // A's shard now contains C's edit

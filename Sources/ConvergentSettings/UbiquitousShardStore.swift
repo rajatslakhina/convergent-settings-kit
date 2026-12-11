@@ -30,6 +30,25 @@ public actor UbiquitousShardStore: ShardStore {
         Array(kvs.dictionaryRepresentation.keys)
     }
 
+    /// Sizes every key, whatever its value type: `Data` and strings by their byte count, other
+    /// property-list values by their binary property-list encoding. Apple does not document how
+    /// it counts toward the quota, so this is an estimate.
+    public func entrySizes() -> [String: Int] {
+        var sizes: [String: Int] = [:]
+        for (key, value) in kvs.dictionaryRepresentation {
+            let valueBytes: Int
+            if let data = value as? Data {
+                valueBytes = data.count
+            } else if let string = value as? String {
+                valueBytes = string.utf8.count
+            } else {
+                valueBytes = (try? PropertyListSerialization.data(fromPropertyList: value, format: .binary, options: 0))?.count ?? 0
+            }
+            sizes[key] = Saturating.add(key.utf8.count, valueBytes)
+        }
+        return sizes
+    }
+
     /// Asks the system to exchange data with iCloud soon. Returns `false` if the app lacks the
     /// entitlement or the in-memory and on-disk stores could not be reconciled.
     @discardableResult
@@ -39,8 +58,10 @@ public actor UbiquitousShardStore: ShardStore {
 
     /// External change notifications, reduced to `Sendable` values.
     ///
-    /// Call `SettingsSyncEngine.pull()` on `.serverChange` and `.initialSync`; call
-    /// `SettingsSyncEngine.resetForAccountChange()` and then `pull()` on `.accountChange`, so the
+    /// Call `SettingsSyncEngine.sync()` on `.serverChange` and `.initialSync`; treat
+    /// `.quotaViolation` as a signal to inspect `SyncReport.push` and shrink the app's other keys;
+    /// call
+    /// `SettingsSyncEngine.resetForAccountChange()` and then `sync()` on `.accountChange`, so the
     /// previous account's settings are never written into the new account's store.
     public nonisolated static func externalChanges() -> AsyncStream<ExternalChange> {
         AsyncStream { continuation in

@@ -22,6 +22,12 @@ struct Fleet {
         self.engines = engines
     }
 
+    /// Every engine has read its own key, so it accepts edits.
+    func loaded() async throws -> Fleet {
+        for engine in engines.values { try await engine.load() }
+        return self
+    }
+
     func engine(_ name: String, file: StaticString = #filePath, line: UInt = #line) throws -> SettingsSyncEngine {
         try XCTUnwrap(engines[name], file: file, line: line)
     }
@@ -49,7 +55,7 @@ final class EngineConvergenceTests: XCTestCase {
     let launches = fieldKey("launches")
 
     func testThreeOfflineEditsToDifferentFieldsAllSurvive() async throws {
-        let fleet = Fleet(["iPhone", "iPad", "Mac"])
+        let fleet = try await Fleet(["iPhone", "iPad", "Mac"]).loaded()
         for name in fleet.names { await fleet.cloud.setOnline(false, device: name) }
 
         try await fleet.engine("iPhone").set(.text("dark"), for: appearance)
@@ -98,50 +104,113 @@ final class EngineConvergenceTests: XCTestCase {
         XCTAssertEqual(envelope.state.members(of: tags), ["mentions"])
     }
 
-    func testRandomOfflineHistoriesConvergeToTheJoinOfEveryEdit() async throws {
+    /// The oracle is built from the operation log alone (latest register write by timestamp,
+    /// sum of counter deltas, latest add/remove per element), not from the engines' states.
+    /// Histories include offline periods, partial syncs, overlapping pull/push, engine restarts
+    /// (a new engine on the same install) and 31-day clock jumps that trigger retirement.
+    func testRandomHistoriesConvergeToTheOracleBuiltFromTheOperationLog() async throws {
         let register = fieldKey("f1")
         let counter = fieldKey("f2")
         let set = fieldKey("f3")
-        for seed in UInt64(0)..<40 {
-            let fleet = Fleet(["A", "B", "C"])
-            var rng = SplitMix64(seed: seed)
-            var oracle = SettingsState.empty
-            for _ in 0..<40 {
-                let name = Gen.pick(fleet.names, &rng)
-                let engine = try fleet.engine(name)
-                switch Int.random(in: 0...5, using: &rng) {
-                case 0:
-                    let online = await fleet.cloud.isOnline(name)
-                    await fleet.cloud.setOnline(!online, device: name)
-                case 1:
-                    await fleet.cloud.sync(device: name)
-                    _ = try await engine.sync()
-                case 2:
-                    try await engine.set(Gen.value(&rng), for: register)
-                case 3:
-                    try await engine.increment(counter, by: Int64.random(in: -2...3, using: &rng))
-                case 4:
-                    let element = Gen.pick(["a", "b", "c"], &rng)
-                    if Bool.random(using: &rng) {
-                        try await engine.insert(element, into: set)
-                    } else {
-                        try await engine.remove(element, from: set)
-                    }
-                default:
-                    try fleet.clock(name).advance(by: Int64.random(in: 0...5, using: &rng))
-                }
-                oracle = oracle.joined(with: await engine.snapshot)
+        let names = ["A", "B", "C"]
+        var retirements = 0
+        var restarts = 0
+        for seed in UInt64(0)..<60 {
+            let cloud = SimulatedKeyValueCloud()
+            let clock = ManualClock(1_000_000)
+            func makeEngine(_ name: String) -> SettingsSyncEngine {
+                SettingsSyncEngine(node: NodeID(trusted: name), store: cloud.store(for: name), now: clock.closure)
             }
-            try await fleet.syncAll()
-            for name in fleet.names {
-                let snapshot = try await fleet.engine(name).snapshot
-                XCTAssertEqual(snapshot, oracle, "seed \(seed), device \(name)")
+            var engines = Dictionary(uniqueKeysWithValues: names.map { ($0, makeEngine($0)) })
+            for engine in engines.values { try await engine.load() }
+            var rng = SplitMix64(seed: seed)
+            var registerWrites: [(HLCTimestamp, SettingValue)] = []
+            var counterTotal: Int64 = 0
+            var elementOps: [String: [(HLCTimestamp, Bool)]] = [:]
+
+            for _ in 0..<50 {
+                let name = Gen.pick(names, &rng)
+                let engine = try XCTUnwrap(engines[name])
+                switch Int.random(in: 0...9, using: &rng) {
+                case 0:
+                    let online = await cloud.isOnline(name)
+                    await cloud.setOnline(!online, device: name)
+                case 1, 2:
+                    await cloud.sync(device: name)
+                    let report = await engine.sync()
+                    retirements += report.pull.events.filter {
+                        if case .retiredShard = $0 { return true } else { return false }
+                    }.count
+                case 3:
+                    let value = Gen.value(&rng)
+                    registerWrites.append((try await engine.set(value, for: register), value))
+                case 4:
+                    let delta = Int64.random(in: -2...3, using: &rng)
+                    try await engine.increment(counter, by: delta)
+                    counterTotal += delta
+                case 5:
+                    let element = Gen.pick(["a", "b", "c"], &rng)
+                    let add = Bool.random(using: &rng)
+                    let stamp: HLCTimestamp
+                    if add {
+                        stamp = try await engine.insert(element, into: set)
+                    } else {
+                        stamp = try await engine.remove(element, from: set)
+                    }
+                    elementOps[element, default: []].append((stamp, add))
+                case 6:
+                    clock.advance(by: Int64.random(in: 0...5, using: &rng))
+                case 7:
+                    // Overlapping pull and push on one engine.
+                    async let pulled = engine.pull()
+                    async let pushed = try? engine.push()
+                    _ = await (pulled, pushed)
+                case 8:
+                    // App relaunch: push (to the device's local store), then start a new engine.
+                    _ = try await engine.push()
+                    let relaunched = makeEngine(name)
+                    try await relaunched.load()
+                    engines[name] = relaunched
+                    restarts += 1
+                default:
+                    if Int.random(in: 0...3, using: &rng) == 0 { clock.advance(by: 31 * 24 * 60 * 60 * 1000) }
+                }
+            }
+
+            for _ in 0..<2 {
+                for name in names {
+                    await cloud.setOnline(true, device: name)
+                    await cloud.sync(device: name)
+                    _ = try await XCTUnwrap(engines[name]).sync()
+                }
+            }
+
+            let expectedRegister = registerWrites.max { $0.0 < $1.0 }?.1
+            let expectedMembers = elementOps.compactMap { element, ops in
+                ops.max { $0.0 < $1.0 }.flatMap { $0.1 ? element : nil }
+            }.sorted()
+            for name in names {
+                let engine = try XCTUnwrap(engines[name])
+                let context = "seed \(seed), device \(name)"
+                let value = await engine.value(of: register)
+                XCTAssertEqual(value, expectedRegister, context)
+                let count = await engine.count(of: counter)
+                XCTAssertEqual(count ?? 0, counterTotal, context)
+                let members = await engine.members(of: set)
+                XCTAssertEqual(members ?? [], expectedMembers, context)
+            }
+            let first = try await XCTUnwrap(engines["A"]).snapshot
+            for name in names {
+                let snapshot = try await XCTUnwrap(engines[name]).snapshot
+                XCTAssertEqual(snapshot, first, "seed \(seed): \(name) differs from A")
             }
         }
+        XCTAssertGreaterThan(retirements, 0, "the histories must exercise retirement")
+        XCTAssertGreaterThan(restarts, 0, "the histories must exercise restarts")
     }
 
     func testAnEditMadeAfterSeeingAnotherWinsEvenWithASlowerClock() async throws {
-        let fleet = Fleet(["A", "B"])
+        let fleet = try await Fleet(["A", "B"]).loaded()
         try fleet.clock("B").set(10_000_000)  // B's clock is far ahead
         try fleet.clock("A").set(1_000)
         try await fleet.engine("B").set(.text("dark"), for: appearance)
@@ -165,7 +234,7 @@ final class EngineConvergenceTests: XCTestCase {
     }
 
     func testAnOverriddenValueIsReportedOnTheDeviceThatLostIt() async throws {
-        let fleet = Fleet(["A", "B"])
+        let fleet = try await Fleet(["A", "B"]).loaded()
         try fleet.clock("B").advance(by: 10)
         try await fleet.engine("A").set(.text("dark"), for: appearance)
         try await fleet.engine("B").set(.text("light"), for: appearance)
@@ -180,7 +249,7 @@ final class EngineConvergenceTests: XCTestCase {
     }
 
     func testAClockFarAheadIsReported() async throws {
-        let fleet = Fleet(["A", "B"])
+        let fleet = try await Fleet(["A", "B"]).loaded()
         try fleet.clock("B").advance(by: 3_600_000)
         try await fleet.engine("B").set(.bool(true), for: appearance)
         _ = try await fleet.engine("B").push()
@@ -190,7 +259,7 @@ final class EngineConvergenceTests: XCTestCase {
     }
 
     func testPushIsANoOpWhenTheStoreAlreadyHoldsTheState() async throws {
-        let fleet = Fleet(["A"])
+        let fleet = try await Fleet(["A"]).loaded()
         let engine = try fleet.engine("A")
         let empty = try await engine.push()
         XCTAssertEqual(empty, .unchanged, "an install with no settings writes nothing")
@@ -200,8 +269,8 @@ final class EngineConvergenceTests: XCTestCase {
         XCTAssertEqual(second, .unchanged)
     }
 
-    func testFieldsThisVersionNeverReadsArePreservedOnRewrite() async throws {
-        let fleet = Fleet(["New", "Old"])
+    func testAFieldThisInstallNeverTouchedIsCarriedInItsOwnShard() async throws {
+        let fleet = try await Fleet(["New", "Old"]).loaded()
         let future = fieldKey("future.layout")
         try await fleet.engine("New").set(.text("grid"), for: future)
         try await fleet.syncAll()
@@ -220,7 +289,7 @@ final class EngineGuardTests: XCTestCase {
     let appearance = fieldKey("appearance")
 
     func testEditingAFieldAsTheWrongKindThrows() async throws {
-        let engine = try Fleet(["A"]).engine("A")
+        let engine = try await Fleet(["A"]).loaded().engine("A")
         try await engine.set(.bool(true), for: appearance)
         do {
             try await engine.increment(appearance)
@@ -231,7 +300,7 @@ final class EngineGuardTests: XCTestCase {
     }
 
     func testEmptyAndOversizedSetElementsAreRejected() async throws {
-        let engine = try Fleet(["A"]).engine("A")
+        let engine = try await Fleet(["A"]).loaded().engine("A")
         let tags = fieldKey("tags")
         for bad in ["", String(repeating: "x", count: 65)] {
             do {
@@ -248,7 +317,7 @@ final class EngineGuardTests: XCTestCase {
     func testAWriteThatWouldExceedTheByteQuotaIsRefusedAndNothingIsWritten() async throws {
         let policy = SyncPolicy(quota: QuotaPolicy(maxTotalBytes: 200, maxKeys: 10, reservedBytes: 0),
                                 staleAfterMillis: 1_000, maxForwardSkewMillis: 1_000)
-        let fleet = Fleet(["A"], policy: policy)
+        let fleet = try await Fleet(["A"], policy: policy).loaded()
         let engine = try fleet.engine("A")
         try await engine.set(.text(String(repeating: "x", count: 300)), for: appearance)
         do {
@@ -266,7 +335,7 @@ final class EngineGuardTests: XCTestCase {
     func testOtherKeysCountTowardsTheKeyLimit() async throws {
         let policy = SyncPolicy(quota: QuotaPolicy(maxTotalBytes: 1_000_000, maxKeys: 1, reservedBytes: 0),
                                 staleAfterMillis: 1_000, maxForwardSkewMillis: 1_000)
-        let fleet = Fleet(["A"], policy: policy)
+        let fleet = try await Fleet(["A"], policy: policy).loaded()
         await fleet.cloud.store(for: "A").setData(Data("other".utf8), forKey: "app.otherKey")
         let engine = try fleet.engine("A")
         _ = await engine.pull()
@@ -281,7 +350,7 @@ final class EngineGuardTests: XCTestCase {
 
     func testANewerFormatShardIsNeitherMergedNorDeletedEvenWhenStale() async throws {
         let policy = SyncPolicy(quota: .iCloudKeyValueStore, staleAfterMillis: 10, maxForwardSkewMillis: 1_000)
-        let fleet = Fleet(["A"], policy: policy)
+        let fleet = try await Fleet(["A"], policy: policy).loaded()
         let key = ShardCodec.key(for: nodeID("Z"))
         let payload = Data(#"{"formatVersion":7,"writtenAtMillis":0}"#.utf8)
         await fleet.cloud.store(for: "A").setData(payload, forKey: key)
@@ -296,7 +365,7 @@ final class EngineGuardTests: XCTestCase {
     }
 
     func testAccountChangeDropsLocalState() async throws {
-        let engine = try Fleet(["A"]).engine("A")
+        let engine = try await Fleet(["A"]).loaded().engine("A")
         try await engine.set(.bool(true), for: appearance)
         await engine.resetForAccountChange()
         let snapshot = await engine.snapshot
@@ -309,6 +378,7 @@ final class EngineGuardTests: XCTestCase {
         let cloud = SimulatedKeyValueCloud()
         let gate = GatedStore(inner: cloud.store(for: "A"))
         let engine = SettingsSyncEngine(node: nodeID("A"), store: gate)
+        try await engine.load()
         try await engine.set(.bool(true), for: appearance)
         let push = Task { try await engine.push() }
         await waitUntil { await gate.hasBlockedWrite }
@@ -325,11 +395,13 @@ final class EngineGuardTests: XCTestCase {
     func testAPullThatReadTheOldAccountDiscardsWhatItRead() async throws {
         let cloud = SimulatedKeyValueCloud()
         let otherEngine = SettingsSyncEngine(node: nodeID("B"), store: cloud.store(for: "A"))
+        try await otherEngine.load()
         try await otherEngine.set(.text("old-account"), for: appearance)
         _ = try await otherEngine.push()
 
         let gate = GatedReadStore(inner: cloud.store(for: "A"))
         let engine = SettingsSyncEngine(node: nodeID("A"), store: gate)
+        try await engine.load()
         let pull = Task { await engine.pull() }
         await waitUntil { await gate.hasBlockedRead }
         await engine.resetForAccountChange()
@@ -345,6 +417,7 @@ final class EngineGuardTests: XCTestCase {
         let owner = nodeID("A")
         let recorder = RecordingStore(inner: cloud.store(for: "A"), owner: owner)
         let engine = SettingsSyncEngine(node: owner, store: recorder)
+        try await engine.load()
         let counter = fieldKey("count")
         let tags = fieldKey("tags")
 
@@ -373,6 +446,156 @@ final class EngineGuardTests: XCTestCase {
         XCTAssertEqual(written.last, final)
         XCTAssertEqual(final.count(of: counter), 30)
         XCTAssertEqual(final.members(of: tags)?.count, 30)
+    }
+
+    func testARelaunchedEngineNeverShrinksItsOwnShard() async throws {
+        let cloud = SimulatedKeyValueCloud()
+        let a = nodeID("A")
+        let tags = fieldKey("tags")
+        let first = SettingsSyncEngine(node: a, store: cloud.store(for: "A"))
+        try await first.load()
+        try await first.set(.text("dark"), for: appearance)
+        _ = try await first.push()
+        let serverBefore = await cloud.serverSnapshot()
+        let before = try XCTUnwrap(Self.decodedShard(serverBefore, node: a))
+
+        // App relaunch: a new engine on the same install edits and pushes before any pull.
+        let second = SettingsSyncEngine(node: a, store: cloud.store(for: "A"))
+        try await second.load()
+        try await second.insert("mentions", into: tags)
+        _ = try await second.push()
+        let serverAfter = await cloud.serverSnapshot()
+        let after = try XCTUnwrap(Self.decodedShard(serverAfter, node: a))
+        XCTAssertTrue(after.dominates(before), "the relaunched engine must not drop what the shard held")
+        XCTAssertEqual(after.value(of: appearance), .text("dark"))
+        XCTAssertEqual(after.members(of: tags), ["mentions"])
+    }
+
+    func testAnOwnShardWrittenByANewerVersionIsNeverOverwritten() async throws {
+        let cloud = SimulatedKeyValueCloud()
+        let payload = Data(#"{"formatVersion":9}"#.utf8)
+        await cloud.store(for: "A").setData(payload, forKey: ShardCodec.key(for: nodeID("A")))
+        let engine = SettingsSyncEngine(node: nodeID("A"), store: cloud.store(for: "A"))
+        do {
+            try await engine.load()
+            XCTFail("expected ownShardWrittenByNewerVersion")
+        } catch {
+            XCTAssertEqual(error, .ownShardWrittenByNewerVersion(9))
+        }
+        _ = await engine.pull()  // a pull reports it and still does not unlock edits
+        do {
+            try await engine.set(.bool(true), for: appearance)
+            XCTFail("expected notLoaded")
+        } catch {
+            XCTAssertEqual(error, .notLoaded)
+        }
+        do {
+            try await engine.push()
+            XCTFail("expected ownShardWrittenByNewerVersion")
+        } catch {
+            XCTAssertEqual(error, .ownShardWrittenByNewerVersion(9))
+        }
+        let server = await cloud.serverSnapshot()
+        XCTAssertEqual(server[ShardCodec.key(for: nodeID("A"))], payload)
+    }
+
+    func testEditsAreRefusedUntilTheEngineHasReadItsOwnKey() async throws {
+        let cloud = SimulatedKeyValueCloud()
+        let engine = SettingsSyncEngine(node: nodeID("A"), store: cloud.store(for: "A"))
+        do {
+            try await engine.increment(fieldKey("count"))
+            XCTFail("expected notLoaded")
+        } catch {
+            XCTAssertEqual(error, .notLoaded)
+        }
+        _ = await engine.pull()
+        try await engine.increment(fieldKey("count"))
+        let count = await engine.count(of: fieldKey("count"))
+        XCTAssertEqual(count, 1)
+    }
+
+    func testARelaunchedEngineKeepsCountingFromItsOwnTally() async throws {
+        let cloud = SimulatedKeyValueCloud()
+        let counter = fieldKey("count")
+        let first = SettingsSyncEngine(node: nodeID("A"), store: cloud.store(for: "A"))
+        try await first.load()
+        try await first.increment(counter, by: 5)
+        _ = try await first.push()
+        let second = SettingsSyncEngine(node: nodeID("A"), store: cloud.store(for: "A"))
+        try await second.load()
+        try await second.increment(counter)
+        _ = try await second.push()
+        let count = await second.count(of: counter)
+        XCTAssertEqual(count, 6, "a relaunch must not restart this install's tally at zero")
+    }
+
+    func testAnUnchangedShardIsRewrittenOnlyOnceItIsHalfwayToStale() async throws {
+        let policy = SyncPolicy(quota: .iCloudKeyValueStore, staleAfterMillis: 1_000, maxForwardSkewMillis: 1_000)
+        let fleet = try await Fleet(["A"], policy: policy).loaded()
+        let engine = try fleet.engine("A")
+        try await engine.set(.bool(true), for: appearance)
+        _ = try await engine.push()
+        try fleet.clock("A").advance(by: 400)
+        let early = try await engine.push()
+        XCTAssertEqual(early, .unchanged)
+        try fleet.clock("A").advance(by: 200)  // 600 ms > 1_000 / 2
+        guard case .written = try await engine.push() else { return XCTFail("expected a heartbeat write") }
+        let after = try await engine.push()
+        XCTAssertEqual(after, .unchanged)
+    }
+
+    func testAShardWithTimestampsFarInTheFutureIsNotMergedUntilTimeCatchesUp() async throws {
+        let fleet = try await Fleet(["A", "B"]).loaded()
+        let twoDays: Int64 = 2 * 24 * 60 * 60 * 1000
+        try fleet.clock("B").advance(by: twoDays)
+        try await fleet.engine("B").set(.text("future"), for: appearance)
+        _ = try await fleet.engine("B").push()
+        await fleet.cloud.sync(device: "A")
+        let report = try await fleet.engine("A").pull()
+        XCTAssertEqual(report.events, [.unreadableShard(key: ShardCodec.key(for: nodeID("B")), reason: .timestampsTooFarAhead)])
+        let before = try await fleet.engine("A").value(of: appearance)
+        XCTAssertNil(before)
+        try fleet.clock("A").advance(by: twoDays)
+        _ = try await fleet.engine("A").pull()
+        let after = try await fleet.engine("A").value(of: appearance)
+        XCTAssertEqual(after, .text("future"))
+    }
+
+    func testSyncKeepsThePullReportWhenThePushFails() async throws {
+        let cloud = SimulatedKeyValueCloud()
+        let roomy = SettingsSyncEngine(node: nodeID("B"), store: cloud.store(for: "B"))
+        try await roomy.load()
+        try await roomy.set(.text("x"), for: appearance)
+        _ = try await roomy.push()
+
+        let tight = SyncPolicy(quota: QuotaPolicy(maxTotalBytes: 400, maxKeys: 10, reservedBytes: 0),
+                               staleAfterMillis: 1_000, maxForwardSkewMillis: 1_000)
+        let engine = SettingsSyncEngine(node: nodeID("A"), store: cloud.store(for: "A"), policy: tight)
+        await cloud.sync(device: "A")
+        try await engine.load()
+        try await engine.set(.text(String(repeating: "y", count: 400)), for: fieldKey("big"))
+        let report = await engine.sync()
+        XCTAssertEqual(report.pull.shardsMerged, 1)
+        guard case .failure(.quotaExceeded) = report.push else { return XCTFail("expected quotaExceeded, got \(report.push)") }
+    }
+
+    func testAShardFromANewerVersionWithAnUnknownCaseIsCorruptAndLeftAlone() async throws {
+        let fleet = try await Fleet(["A"]).loaded()
+        let key = ShardCodec.key(for: nodeID("Z"))
+        // formatVersion 1, but a FieldState case this version does not know.
+        let payload = Data(#"{"formatVersion":1,"node":"Z","writtenAtMillis":0,"state":{"fields":{"appearance":{"vector":{}}}}}"#.utf8)
+        await fleet.cloud.store(for: "A").setData(payload, forKey: key)
+        let report = try await fleet.engine("A").pull()
+        XCTAssertEqual(report.events, [.unreadableShard(key: key, reason: .corrupt)])
+        XCTAssertEqual(report.shardsMerged, 0)
+        let server = await fleet.cloud.serverSnapshot()
+        XCTAssertEqual(server[key], payload)
+    }
+
+    static func decodedShard(_ server: [String: Data], node: NodeID) -> SettingsState? {
+        let key = ShardCodec.key(for: node)
+        guard let data = server[key], case let .shard(envelope) = ShardCodec.decode(data, key: key) else { return nil }
+        return envelope.state
     }
 
     func testMonotonicityCheckRejectsARegression() {

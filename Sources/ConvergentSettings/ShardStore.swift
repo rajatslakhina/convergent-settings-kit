@@ -10,6 +10,21 @@ public protocol ShardStore: Sendable {
     func setData(_ data: Data, forKey key: String) async
     func removeValue(forKey key: String) async
     func allKeys() async -> [String]
+    /// Every key in the store with the size it occupies (key bytes plus value bytes), including
+    /// keys the app stores for other purposes. Used for quota projection.
+    func entrySizes() async -> [String: Int]
+}
+
+extension ShardStore {
+    /// Default: sizes every key whose value is `Data`; other keys count as their name only.
+    public func entrySizes() async -> [String: Int] {
+        var sizes: [String: Int] = [:]
+        for key in await allKeys() {
+            let valueBytes = await data(forKey: key)?.count ?? 0
+            sizes[key] = Saturating.add(key.utf8.count, valueBytes)
+        }
+        return sizes
+    }
 }
 
 /// An in-process model of a per-key last-writer-wins cloud store with offline devices.

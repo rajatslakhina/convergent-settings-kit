@@ -10,7 +10,8 @@ public struct QuotaPolicy: Sendable, Equatable {
     public let reservedBytes: Int
 
     /// Apple documents a 1 MB total and a 1,024-key limit for iCloud key-value storage. This
-    /// policy treats 1 MB as 1,048,576 bytes of key names plus values and reserves 64 KiB.
+    /// policy treats 1 MB as 1,048,576 bytes of key names plus values and reserves 64 KiB, so
+    /// writes may bring the store up to 983,040 bytes.
     public static let iCloudKeyValueStore = QuotaPolicy(maxTotalBytes: 1_048_576, maxKeys: 1024, reservedBytes: 65_536)
 
     /// Negative inputs are clamped to zero.
@@ -33,30 +34,45 @@ public struct SyncPolicy: Sendable, Equatable {
     public let staleAfterMillis: Int64
     /// A remote timestamp more than this far ahead of the local clock is reported as `clockSkew`.
     public let maxForwardSkewMillis: Int64
+    /// A shard carrying any timestamp more than this far ahead of the local clock is not merged
+    /// (reported as `unreadableShard(.timestampsTooFarAhead)`), so one broken or hostile clock
+    /// cannot pin a setting or exhaust every device's hybrid logical clock. It is merged once
+    /// real time catches up.
+    public let maxAcceptedFutureMillis: Int64
 
     public static let `default` = SyncPolicy(
         quota: .iCloudKeyValueStore,
         staleAfterMillis: 30 * 24 * 60 * 60 * 1000,
-        maxForwardSkewMillis: 5 * 60 * 1000
+        maxForwardSkewMillis: 5 * 60 * 1000,
+        maxAcceptedFutureMillis: 24 * 60 * 60 * 1000
     )
 
-    /// Negative durations are clamped to zero.
-    public init(quota: QuotaPolicy, staleAfterMillis: Int64, maxForwardSkewMillis: Int64) {
+    /// Negative durations are clamped to zero, and `maxAcceptedFutureMillis` is raised to at
+    /// least `maxForwardSkewMillis`.
+    public init(quota: QuotaPolicy, staleAfterMillis: Int64, maxForwardSkewMillis: Int64,
+                maxAcceptedFutureMillis: Int64 = 24 * 60 * 60 * 1000) {
         self.quota = quota
         self.staleAfterMillis = max(0, staleAfterMillis)
         self.maxForwardSkewMillis = max(0, maxForwardSkewMillis)
+        self.maxAcceptedFutureMillis = max(self.maxForwardSkewMillis, maxAcceptedFutureMillis)
     }
 }
 
 public enum SyncError: Error, Equatable, Sendable {
+    /// Edits are refused until `load()` or `pull()` has read this install's own key.
+    case notLoaded
     /// Set elements must be 1...64 UTF-8 bytes.
     case invalidElement(String)
     /// The field already holds a different kind of state on this device.
     case kindMismatch(field: FieldKey, existing: FieldState.Kind, attempted: FieldState.Kind)
-    /// Writing this shard would take the store past `QuotaPolicy.usableBytes`. Nothing was written.
+    /// Writing this shard would take the store past `QuotaPolicy.usableBytes`, as projected from
+    /// the key sizes this device saw at its last pull. Nothing was written.
     case quotaExceeded(projectedBytes: Int, limitBytes: Int)
     /// Writing this shard would take the store past `QuotaPolicy.maxKeys`. Nothing was written.
     case keyLimitExceeded(projectedKeys: Int, limitKeys: Int)
+    /// This install's own key holds a shard in a newer format (the app was downgraded). The engine
+    /// refuses to overwrite it.
+    case ownShardWrittenByNewerVersion(Int)
     case encodingFailed
 }
 
@@ -71,7 +87,8 @@ public enum SyncEvent: Sendable, Equatable {
     /// Merged state carries a timestamp from `node` this far ahead of the local wall clock.
     /// Reported on every pull until real time catches up.
     case clockSkew(node: NodeID, aheadByMillis: Int64)
-    /// A shard key whose contents this version cannot merge. It is left in place, untouched.
+    /// A shard this version does not merge: newer format, corrupt, or carrying timestamps beyond
+    /// `maxAcceptedFutureMillis`. It is left in place, untouched, and never retired.
     case unreadableShard(key: String, reason: UnreadableReason)
     /// A stale shard was deleted because a live shard already contained all of it.
     case retiredShard(node: NodeID, dominatedBy: NodeID)
@@ -79,6 +96,7 @@ public enum SyncEvent: Sendable, Equatable {
     public enum UnreadableReason: Sendable, Equatable {
         case newerFormat(Int)
         case corrupt
+        case timestampsTooFarAhead
     }
 }
 
@@ -91,6 +109,12 @@ public struct PullReport: Sendable, Equatable {
     /// `true` if `resetForAccountChange()` ran while this pull was reading; its results were
     /// discarded rather than merged into the new account's state.
     public let abandoned: Bool
+}
+
+/// The result of `sync()`: the pull's report, and the push's outcome or error.
+public struct SyncReport: Sendable, Equatable {
+    public let pull: PullReport
+    public let push: Result<PushOutcome, SyncError>
 }
 
 public enum PushOutcome: Sendable, Equatable {
