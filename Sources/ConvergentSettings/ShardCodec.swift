@@ -42,8 +42,9 @@ public enum ShardCodec {
         case corrupt
     }
 
-    /// Deterministic bytes: equal states always encode to identical data (keys are sorted), so
-    /// "nothing changed" is a byte comparison and sizes do not jitter between writes.
+    /// Deterministic key order (keys are sorted), so a state's encoded size does not depend on
+    /// dictionary iteration order. Whether anything changed is decided by comparing states, not
+    /// bytes: every envelope embeds its write time.
     public static func encode(_ envelope: ShardEnvelope) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]

@@ -61,6 +61,8 @@ public struct SyncPolicy: Sendable, Equatable {
 public enum SyncError: Error, Equatable, Sendable {
     /// Edits are refused until `load()` or `pull()` has read this install's own key.
     case notLoaded
+    /// `resetForAccountChange()` ran while `load()` was reading; call `load()` or `pull()` again.
+    case accountChanged
     /// Set elements must be 1...64 UTF-8 bytes.
     case invalidElement(String)
     /// The field already holds a different kind of state on this device.
@@ -122,8 +124,6 @@ public enum PushOutcome: Sendable, Equatable {
     case written(bytes: Int)
     /// The store already holds this device's current state.
     case unchanged
-    /// Another push was already writing; it will pick up the current state before it returns.
-    case coalesced
     /// The account changed while the write was in flight; the write was withdrawn.
     case withdrawnAfterAccountChange
 }

@@ -13,9 +13,16 @@ public protocol ShardStore: Sendable {
     /// Every key in the store with the size it occupies (key bytes plus value bytes), including
     /// keys the app stores for other purposes. Used for quota projection.
     func entrySizes() async -> [String: Int]
+    /// Whether this device's view of the store is known to be current. The engine retires stale
+    /// shards only when this is `true`, because a delete planned from an out-of-date view can hit
+    /// a shard that has since been rewritten.
+    func viewIsCurrent() async -> Bool
 }
 
 extension ShardStore {
+    /// Default: `false`, so a store that cannot vouch for its view never triggers retirement.
+    public func viewIsCurrent() async -> Bool { false }
+
     /// Default: sizes every key whose value is `Data`; other keys count as their name only.
     public func entrySizes() async -> [String: Int] {
         var sizes: [String: Int] = [:]
@@ -100,6 +107,12 @@ public actor SimulatedKeyValueCloud {
         devices[device] = state
     }
 
+    /// Online, nothing queued, and the device's view equals the server.
+    func isViewCurrent(device: String) -> Bool {
+        guard let state = devices[device] else { return server.isEmpty }
+        return state.online && state.pending.isEmpty && state.view == server
+    }
+
     func keys(device: String) -> [String] {
         devices[device].map { Array($0.view.keys) } ?? []
     }
@@ -124,5 +137,9 @@ public struct SimulatedDeviceStore: ShardStore {
 
     public func allKeys() async -> [String] {
         await cloud.keys(device: device)
+    }
+
+    public func viewIsCurrent() async -> Bool {
+        await cloud.isViewCurrent(device: device)
     }
 }

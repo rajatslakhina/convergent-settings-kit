@@ -106,8 +106,9 @@ final class EngineConvergenceTests: XCTestCase {
 
     /// The oracle is built from the operation log alone (latest register write by timestamp,
     /// sum of counter deltas, latest add/remove per element), not from the engines' states.
-    /// Histories include offline periods, partial syncs, overlapping pull/push, engine restarts
-    /// (a new engine on the same install) and 31-day clock jumps that trigger retirement.
+    /// Histories include per-device clocks up to a minute apart, offline periods, partial syncs,
+    /// view refreshes without a pull, overlapping pull/push, engine restarts (a new engine on the
+    /// same install) and 31-day clock jumps that trigger retirement.
     func testRandomHistoriesConvergeToTheOracleBuiltFromTheOperationLog() async throws {
         let register = fieldKey("f1")
         let counter = fieldKey("f2")
@@ -117,21 +118,25 @@ final class EngineConvergenceTests: XCTestCase {
         var restarts = 0
         for seed in UInt64(0)..<60 {
             let cloud = SimulatedKeyValueCloud()
-            let clock = ManualClock(1_000_000)
+            var rng = SplitMix64(seed: seed)
+            // Each device has its own clock, up to a minute apart.
+            let clocks = Dictionary(uniqueKeysWithValues: names.map {
+                ($0, ManualClock(1_000_000 + Int64.random(in: -60_000...60_000, using: &rng)))
+            })
             func makeEngine(_ name: String) -> SettingsSyncEngine {
-                SettingsSyncEngine(node: NodeID(trusted: name), store: cloud.store(for: name), now: clock.closure)
+                let clock = clocks[name] ?? ManualClock(1_000_000)
+                return SettingsSyncEngine(node: NodeID(trusted: name), store: cloud.store(for: name), now: clock.closure)
             }
             var engines = Dictionary(uniqueKeysWithValues: names.map { ($0, makeEngine($0)) })
             for engine in engines.values { try await engine.load() }
-            var rng = SplitMix64(seed: seed)
             var registerWrites: [(HLCTimestamp, SettingValue)] = []
             var counterTotal: Int64 = 0
             var elementOps: [String: [(HLCTimestamp, Bool)]] = [:]
 
-            for _ in 0..<50 {
+            for _ in 0..<60 {
                 let name = Gen.pick(names, &rng)
                 let engine = try XCTUnwrap(engines[name])
-                switch Int.random(in: 0...9, using: &rng) {
+                switch Int.random(in: 0...10, using: &rng) {
                 case 0:
                     let online = await cloud.isOnline(name)
                     await cloud.setOnline(!online, device: name)
@@ -159,7 +164,7 @@ final class EngineConvergenceTests: XCTestCase {
                     }
                     elementOps[element, default: []].append((stamp, add))
                 case 6:
-                    clock.advance(by: Int64.random(in: 0...5, using: &rng))
+                    try XCTUnwrap(clocks[name]).advance(by: Int64.random(in: 0...5, using: &rng))
                 case 7:
                     // Overlapping pull and push on one engine.
                     async let pulled = engine.pull()
@@ -172,8 +177,13 @@ final class EngineConvergenceTests: XCTestCase {
                     try await relaunched.load()
                     engines[name] = relaunched
                     restarts += 1
+                case 9:
+                    // The store refreshes this device's view without the app pulling.
+                    await cloud.sync(device: name)
                 default:
-                    if Int.random(in: 0...3, using: &rng) == 0 { clock.advance(by: 31 * 24 * 60 * 60 * 1000) }
+                    if Int.random(in: 0...3, using: &rng) == 0 {
+                        for clock in clocks.values { clock.advance(by: 31 * 24 * 60 * 60 * 1000) }
+                    }
                 }
             }
 
@@ -364,24 +374,88 @@ final class EngineGuardTests: XCTestCase {
         XCTAssertEqual(server[key], payload)
     }
 
-    func testAccountChangeDropsLocalState() async throws {
+    func testAccountChangeDropsLocalStateAndRequiresANewLoad() async throws {
         let engine = try await Fleet(["A"]).loaded().engine("A")
         try await engine.set(.bool(true), for: appearance)
         await engine.resetForAccountChange()
         let snapshot = await engine.snapshot
         XCTAssertEqual(snapshot, .empty)
+        do {
+            try await engine.set(.bool(false), for: appearance)
+            XCTFail("expected notLoaded: the new account's own key has not been read")
+        } catch {
+            XCTAssertEqual(error, .notLoaded)
+        }
         let outcome = try await engine.push()
         XCTAssertEqual(outcome, .unchanged)
     }
 
+    func testAPushWhoseLoadSpansAnAccountChangeIsWithdrawnAndWritesNothing() async throws {
+        let cloud = SimulatedKeyValueCloud()
+        let gate = BlockingStore(inner: cloud.store(for: "A"), blocking: .read)
+        let engine = SettingsSyncEngine(node: nodeID("A"), store: gate)
+        let push = Task { try await engine.push() }
+        await waitUntil { await gate.isBlocked }
+        await engine.resetForAccountChange()
+        await gate.open()
+        let outcome = try await push.value
+        XCTAssertEqual(outcome, .withdrawnAfterAccountChange)
+        let server = await cloud.serverSnapshot()
+        XCTAssertTrue(server.isEmpty)
+    }
+
+    func testALoadThatSpansAnAccountChangeThrowsAndKeepsNothingFromTheOldAccount() async throws {
+        let cloud = SimulatedKeyValueCloud()
+        let old = SettingsSyncEngine(node: nodeID("A"), store: cloud.store(for: "A"))
+        try await old.load()
+        try await old.set(.text("old-account"), for: appearance)
+        _ = try await old.push()
+
+        let gate = BlockingStore(inner: cloud.store(for: "A"), blocking: .read)
+        let engine = SettingsSyncEngine(node: nodeID("A"), store: gate)
+        let load = Task { () -> SyncError? in
+            do throws(SyncError) { try await engine.load(); return nil } catch { return error }
+        }
+        await waitUntil { await gate.isBlocked }
+        await engine.resetForAccountChange()
+        await gate.open()
+        let error = await load.value
+        XCTAssertEqual(error, SyncError.accountChanged)
+        let snapshot = await engine.snapshot
+        XCTAssertEqual(snapshot, .empty)
+    }
+
+    func testARetirementThatSpansAnAccountChangeReportsTheWholePullAsAbandoned() async throws {
+        let cloud = SimulatedKeyValueCloud()
+        let clock = ManualClock(1_000_000)
+        let day: Int64 = 24 * 60 * 60 * 1000
+        // C writes, A absorbs it, then A is fresh and C stale.
+        let c = SettingsSyncEngine(node: nodeID("C"), store: cloud.store(for: "C"), now: clock.closure)
+        try await c.load()
+        try await c.set(.bool(true), for: appearance)
+        _ = try await c.push()
+        clock.advance(by: 31 * day)
+        let gate = BlockingStore(inner: cloud.store(for: "A"), blocking: .remove)
+        let a = SettingsSyncEngine(node: nodeID("A"), store: gate, now: clock.closure)
+        await cloud.sync(device: "A")
+        _ = await a.sync()  // A's shard now dominates C's; no retirement yet (A's shard was absent)
+        let pull = Task { await a.pull() }
+        await waitUntil { await gate.isBlocked }
+        await a.resetForAccountChange()
+        await gate.open()
+        let report = await pull.value
+        XCTAssertTrue(report.abandoned)
+        XCTAssertEqual(report.events, [])
+    }
+
     func testAWriteInFlightDuringAnAccountChangeIsWithdrawn() async throws {
         let cloud = SimulatedKeyValueCloud()
-        let gate = GatedStore(inner: cloud.store(for: "A"))
+        let gate = BlockingStore(inner: cloud.store(for: "A"), blocking: .write)
         let engine = SettingsSyncEngine(node: nodeID("A"), store: gate)
         try await engine.load()
         try await engine.set(.bool(true), for: appearance)
         let push = Task { try await engine.push() }
-        await waitUntil { await gate.hasBlockedWrite }
+        await waitUntil { await gate.isBlocked }
         let landed = await cloud.serverSnapshot()
         XCTAssertNotNil(landed[ShardCodec.key(for: nodeID("A"))], "the write reached the store")
         await engine.resetForAccountChange()
@@ -399,11 +473,11 @@ final class EngineGuardTests: XCTestCase {
         try await otherEngine.set(.text("old-account"), for: appearance)
         _ = try await otherEngine.push()
 
-        let gate = GatedReadStore(inner: cloud.store(for: "A"))
+        let gate = BlockingStore(inner: cloud.store(for: "A"), blocking: .keys)
         let engine = SettingsSyncEngine(node: nodeID("A"), store: gate)
         try await engine.load()
         let pull = Task { await engine.pull() }
-        await waitUntil { await gate.hasBlockedRead }
+        await waitUntil { await gate.isBlocked }
         await engine.resetForAccountChange()
         await gate.open()
         let report = await pull.value
@@ -440,7 +514,9 @@ final class EngineGuardTests: XCTestCase {
 
         let written = await recorder.writtenStates
         XCTAssertGreaterThan(written.count, 1)
-        XCTAssertTrue(outcomes.contains(.coalesced), "pushes must actually have overlapped")
+        let waited = await engine.pushesThatWaited
+        XCTAssertGreaterThan(waited, 0, "pushes must actually have overlapped")
+        XCTAssertFalse(outcomes.isEmpty)
         XCTAssertTrue(isMonotone(written), "every write must contain the one before it")
         let final = await engine.snapshot
         XCTAssertEqual(written.last, final)
@@ -596,6 +672,77 @@ final class EngineGuardTests: XCTestCase {
         let key = ShardCodec.key(for: node)
         guard let data = server[key], case let .shard(envelope) = ShardCodec.decode(data, key: key) else { return nil }
         return envelope.state
+    }
+
+    func testARelaunchAfterTheClockWasSetBackKeepsItsOwnFarFutureShard() async throws {
+        let cloud = SimulatedKeyValueCloud()
+        let twoDays: Int64 = 2 * 24 * 60 * 60 * 1000
+        let clock = ManualClock(1_000_000 + twoDays)  // the user set the clock forward
+        let first = SettingsSyncEngine(node: nodeID("A"), store: cloud.store(for: "A"), now: clock.closure)
+        try await first.load()
+        try await first.set(.text("written-in-the-future"), for: appearance)
+        _ = try await first.push()
+        let serverBefore = await cloud.serverSnapshot()
+        let before = try XCTUnwrap(Self.decodedShard(serverBefore, node: nodeID("A")))
+
+        clock.set(1_000_000)  // ... and back, then relaunched; the README's launch path is sync()
+        let relaunched = SettingsSyncEngine(node: nodeID("A"), store: cloud.store(for: "A"), now: clock.closure)
+        _ = await relaunched.sync()
+        try await relaunched.increment(fieldKey("count"))
+        _ = try await relaunched.push()
+        let serverAfter = await cloud.serverSnapshot()
+        let after = try XCTUnwrap(Self.decodedShard(serverAfter, node: nodeID("A")))
+        XCTAssertTrue(after.dominates(before), "an install's own shard is always merged, whatever its timestamps")
+    }
+
+    func testNoRetirementFromAViewThatIsNotCurrent() async throws {
+        let day: Int64 = 24 * 60 * 60 * 1000
+        let fleet = try await Fleet(["A", "C"]).loaded()
+        try await fleet.engine("C").set(.bool(true), for: appearance)
+        try await fleet.syncAll()
+        try fleet.clock("A").advance(by: 31 * day)
+        _ = try await fleet.engine("A").push()  // A fresh, C stale and dominated
+        // C rewrites its shard on the server after A's view was last refreshed.
+        try fleet.clock("C").advance(by: 31 * day)
+        try await fleet.engine("C").insert("new", into: fieldKey("tags"))
+        _ = try await fleet.engine("C").push()
+        let report = try await fleet.engine("A").pull()  // A's view is now behind the server
+        XCTAssertFalse(report.events.contains { if case .retiredShard = $0 { return true } else { return false } })
+        let server = await fleet.cloud.serverSnapshot()
+        XCTAssertNotNil(server[ShardCodec.key(for: nodeID("C"))])
+    }
+
+    func testAVictimRewrittenBetweenPlanAndDeleteIsKept() async throws {
+        let day: Int64 = 24 * 60 * 60 * 1000
+        let cloud = SimulatedKeyValueCloud()
+        let clock = ManualClock(1_000_000)
+        let c = SettingsSyncEngine(node: nodeID("C"), store: cloud.store(for: "C"), now: clock.closure)
+        try await c.load()
+        try await c.set(.bool(true), for: appearance)
+        _ = try await c.push()
+        let cKey = ShardCodec.key(for: nodeID("C"))
+        clock.advance(by: 31 * day)
+        await cloud.sync(device: "A")
+        let rewritten = try ShardCodec.encode(ShardEnvelope(node: nodeID("C"), writtenAtMillis: clock.now, state: .empty))
+        let store = RewrittenUnderneathStore(inner: cloud.store(for: "A"), key: cKey, rewritten: rewritten)
+        let a = SettingsSyncEngine(node: nodeID("A"), store: store, now: clock.closure)
+        _ = await a.sync()   // A's shard now dominates C's
+        let report = await a.pull()
+        XCTAssertFalse(report.events.contains { if case .retiredShard = $0 { return true } else { return false } })
+        let server = await cloud.serverSnapshot()
+        XCTAssertNotNil(server[cKey])
+    }
+
+    func testTextIsStoredInNormalizationFormC() async throws {
+        let engine = try await Fleet(["A"]).loaded().engine("A")
+        let decomposed = "Cafe\u{301}"  // "Café" with a combining accent
+        try await engine.set(.text(decomposed), for: appearance)
+        try await engine.insert(decomposed, into: fieldKey("tags"))
+        let value = await engine.value(of: appearance)
+        guard case let .text(stored)? = value else { return XCTFail("expected text") }
+        XCTAssertEqual(Array(stored.utf8), Array("Caf\u{E9}".utf8))
+        let members = await engine.members(of: fieldKey("tags"))
+        XCTAssertEqual(members.map { $0.map { Array($0.utf8) } }, [Array("Caf\u{E9}".utf8)])
     }
 
     func testMonotonicityCheckRejectsARegression() {

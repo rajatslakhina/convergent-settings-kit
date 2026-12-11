@@ -168,65 +168,89 @@ actor RecordingStore: ShardStore {
     func removeValue(forKey key: String) async { await inner.removeValue(forKey: key) }
 
     func allKeys() async -> [String] { await inner.allKeys() }
+
+    func viewIsCurrent() async -> Bool { await inner.viewIsCurrent() }
 }
 
-/// A store whose next `setData` blocks until the test opens the gate.
-actor GatedStore: ShardStore {
+/// A store that blocks one kind of operation until the test opens the gate.
+actor BlockingStore: ShardStore {
+    enum Operation { case write, read, remove, keys }
+
     private let inner: SimulatedDeviceStore
+    private let blocked: Operation
     private var waiting: CheckedContinuation<Void, Never>?
-    private(set) var hasBlockedWrite = false
+    private var hasBlocked = false
+    private(set) var isBlocked = false
 
-    init(inner: SimulatedDeviceStore) { self.inner = inner }
+    init(inner: SimulatedDeviceStore, blocking: Operation) {
+        self.inner = inner
+        blocked = blocking
+    }
 
-    func data(forKey key: String) async -> Data? { await inner.data(forKey: key) }
+    /// Blocks the first matching operation only.
+    private func gate(_ operation: Operation) async {
+        guard operation == blocked, !hasBlocked else { return }
+        hasBlocked = true
+        await withCheckedContinuation { continuation in
+            waiting = continuation
+            isBlocked = true
+        }
+    }
+
+    func open() {
+        waiting?.resume()
+        waiting = nil
+    }
+
+    func data(forKey key: String) async -> Data? {
+        await gate(.read)
+        return await inner.data(forKey: key)
+    }
 
     func setData(_ data: Data, forKey key: String) async {
         await inner.setData(data, forKey: key)
-        // Suspend *after* the write landed: this models an account switch that happens while
-        // the engine is still awaiting the store call that already wrote.
-        await withCheckedContinuation { continuation in
-            waiting = continuation
-            hasBlockedWrite = true
-        }
+        // Blocks *after* the write landed: an account switch while the engine still awaits it.
+        await gate(.write)
     }
 
-    func open() {
-        waiting?.resume()
-        waiting = nil
+    func removeValue(forKey key: String) async {
+        await gate(.remove)
+        await inner.removeValue(forKey: key)
     }
-
-    func removeValue(forKey key: String) async { await inner.removeValue(forKey: key) }
-
-    func allKeys() async -> [String] { await inner.allKeys() }
-}
-
-/// A store whose `allKeys` blocks until the test opens the gate.
-actor GatedReadStore: ShardStore {
-    private let inner: SimulatedDeviceStore
-    private var waiting: CheckedContinuation<Void, Never>?
-    private(set) var hasBlockedRead = false
-
-    init(inner: SimulatedDeviceStore) { self.inner = inner }
-
-    func data(forKey key: String) async -> Data? { await inner.data(forKey: key) }
-
-    func setData(_ data: Data, forKey key: String) async { await inner.setData(data, forKey: key) }
-
-    func removeValue(forKey key: String) async { await inner.removeValue(forKey: key) }
 
     func allKeys() async -> [String] {
         let keys = await inner.allKeys()
-        await withCheckedContinuation { continuation in
-            waiting = continuation
-            hasBlockedRead = true
-        }
+        await gate(.keys)
         return keys
     }
 
-    func open() {
-        waiting?.resume()
-        waiting = nil
+    func viewIsCurrent() async -> Bool { await inner.viewIsCurrent() }
+}
+
+/// Returns a different (rewritten) value for `key` from the second read on, as if its owner
+/// rewrote it between a reader's plan and its delete.
+actor RewrittenUnderneathStore: ShardStore {
+    private let inner: SimulatedDeviceStore
+    private let key: String
+    private let rewritten: Data
+    private var reads = 0
+
+    init(inner: SimulatedDeviceStore, key: String, rewritten: Data) {
+        self.inner = inner
+        self.key = key
+        self.rewritten = rewritten
     }
+
+    func data(forKey key: String) async -> Data? {
+        guard key == self.key else { return await inner.data(forKey: key) }
+        reads += 1
+        return reads == 1 ? await inner.data(forKey: key) : rewritten
+    }
+
+    func setData(_ data: Data, forKey key: String) async { await inner.setData(data, forKey: key) }
+    func removeValue(forKey key: String) async { await inner.removeValue(forKey: key) }
+    func allKeys() async -> [String] { await inner.allKeys() }
+    func viewIsCurrent() async -> Bool { await inner.viewIsCurrent() }
 }
 
 /// Polls `condition` with yields; fails the test instead of hanging.

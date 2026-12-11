@@ -9,9 +9,30 @@ import Foundation
 /// iCloud account; the tests and the demo use `SimulatedKeyValueCloud`.
 public actor UbiquitousShardStore: ShardStore {
     private let kvs: NSUbiquitousKeyValueStore
+    /// When the last `.serverChange` or `.initialSync` notification arrived through
+    /// `externalChanges()`.
+    private var lastDownload: Date?
+    /// How long after such a notification the view is treated as current.
+    private let freshnessWindow: TimeInterval
 
-    public init() {
+    /// `freshnessWindow`: how long after a download notification `viewIsCurrent()` returns
+    /// `true`. Negative values are treated as zero.
+    public init(freshnessWindow: TimeInterval = 60) {
         kvs = NSUbiquitousKeyValueStore.default
+        self.freshnessWindow = max(0, freshnessWindow)
+    }
+
+    /// A heuristic, because iCloud exposes no "your copy is current" signal: `true` only within
+    /// `freshnessWindow` of a `.serverChange` or `.initialSync` notification delivered through
+    /// this store's `externalChanges()` stream. Retirement therefore runs only right after the
+    /// system has just downloaded changes, and never on a device that has not heard from iCloud.
+    public func viewIsCurrent() -> Bool {
+        guard let lastDownload else { return false }
+        return Date().timeIntervalSince(lastDownload) <= freshnessWindow
+    }
+
+    private func noteDownload() {
+        lastDownload = Date()
     }
 
     public func data(forKey key: String) -> Data? {
@@ -49,28 +70,42 @@ public actor UbiquitousShardStore: ShardStore {
         return sizes
     }
 
-    /// Asks the system to exchange data with iCloud soon. Returns `false` if the app lacks the
-    /// entitlement or the in-memory and on-disk stores could not be reconciled.
+    /// Flags local changes for upload and reconciles the in-memory and on-disk copies. It does not
+    /// wait for a download; the system decides when data moves. Returns `false` if the app lacks
+    /// the entitlement.
     @discardableResult
     public func synchronize() -> Bool {
         kvs.synchronize()
     }
 
-    /// External change notifications, reduced to `Sendable` values.
+    /// External change notifications, reduced to `Sendable` values. Create the stream before the
+    /// launch-time `synchronize()` and `sync()`, so no notification is missed.
     ///
     /// Call `SettingsSyncEngine.sync()` on `.serverChange` and `.initialSync`; treat
     /// `.quotaViolation` as a signal to inspect `SyncReport.push` and shrink the app's other keys;
     /// call
     /// `SettingsSyncEngine.resetForAccountChange()` and then `sync()` on `.accountChange`, so the
     /// previous account's settings are never written into the new account's store.
-    public nonisolated static func externalChanges() -> AsyncStream<ExternalChange> {
+    public nonisolated func externalChanges() -> AsyncStream<ExternalChange> {
         AsyncStream { continuation in
             let token = NotificationCenter.default.addObserver(
                 forName: NSUbiquitousKeyValueStore.didChangeExternallyNotification,
                 object: NSUbiquitousKeyValueStore.default,
                 queue: nil
-            ) { notification in
-                continuation.yield(ExternalChange(userInfo: notification.userInfo))
+            ) { [self] notification in
+                let change = ExternalChange(userInfo: notification.userInfo)
+                if change.reason == .serverChange || change.reason == .initialSync {
+                    // Recorded on the actor before the change is handed to the app, so a sync
+                    // started in response sees the fresh view.
+                    // Notifications are rare (one per download), so per-notification ordering of
+                    // these tasks does not matter: each one just triggers another sync.
+                    Task {
+                        await self.noteDownload()
+                        continuation.yield(change)
+                    }
+                } else {
+                    continuation.yield(change)
+                }
             }
             let box = ObserverToken(token)
             continuation.onTermination = { _ in

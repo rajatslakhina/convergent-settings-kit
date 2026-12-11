@@ -6,25 +6,27 @@ import Foundation
 /// 1. **One writer per key.** Each install writes only `cs.shard.<its NodeID>`. Other installs
 ///    never write it; they may only delete it, under rule 4.
 /// 2. **Shards hold the full state, and they only grow.** A shard is this install's entire merged
-///    state. Before its first write, an engine reads and joins whatever its own key already holds,
-///    so a fresh engine (after an app relaunch) never overwrites its shard with less. Writes are
-///    serialised (at most one in flight) and each writes the state current at that moment.
+///    state. Before it accepts edits or writes, an engine reads and joins whatever its own key
+///    already holds, so an app relaunch never writes less than its shard held. Writes are
+///    serialised: a push that finds another in flight waits for it, then writes whatever is
+///    still missing.
 /// 3. **Merge is a join.** Readers fold every shard with `joined(with:)`, whose laws make the
 ///    result independent of arrival order and duplication.
-/// 4. **Retire only what a fresh shard dominates.** A stale shard is deleted only when a *fresh*
-///    shard (written within `staleAfterMillis`) already contains all of it. A dominator always
-///    has a later write time than its victim, so deletions cannot form a cycle, and the latest
-///    write holding any piece of information is never deleted. Engines rewrite their own shard
-///    at least every `staleAfterMillis / 2` while they keep pushing, so installs in use stay fresh.
+/// 4. **Retire only what a fresh shard dominates, from a current view.** A stale shard is deleted
+///    only when a *fresh* shard already contains all of it, only when the store reports its view
+///    as current, and only if the victim's bytes are unchanged when re-read just before the
+///    delete. For deletions planned from the same view, every dominator was written after its
+///    victim, so deletions cannot form a cycle. Engines rewrite their own shard once it is half
+///    way to stale, so installs in use stay fresh.
 ///
-/// Actor reentrancy: every `await` in this type is a store call. State changes made while a call
-/// is suspended (edits, other pulls) are never overwritten, because remote data is always
-/// *joined into* the current state rather than assigned over a snapshot taken before the await.
+/// Actor reentrancy: every `await` in this type is a store call. Settings changes made while a
+/// call is suspended (edits, other pulls) are never overwritten, because remote data is always
+/// *joined into* the current `state` rather than assigned over a snapshot taken before the await.
+/// Bookkeeping (what the engine believes its own key holds, other keys' sizes) may be refreshed
+/// from a read that a concurrent write has since overtaken; the only effect is a redundant write.
 ///
 /// State is held in memory. The store's own on-device copy is the durable record, so an edit
-/// survives an app kill only once it has been pushed. A new engine must `load()` (or `pull()`)
-/// before it accepts edits: an increment or a timestamp issued without the install's previous
-/// state would lose to that state when the two are joined.
+/// survives an app kill only once it has been pushed.
 public actor SettingsSyncEngine {
     public nonisolated let node: NodeID
     private let store: any ShardStore
@@ -39,9 +41,12 @@ public actor SettingsSyncEngine {
     private var cloudOwnWrittenAt: Int64?
     /// Whether this engine has read its own key since it was created or reset.
     private var ownKeyLoaded = false
-    /// Sizes (key + value bytes) of every *other* key, as of the last pull.
-    private var otherKeyBytes: [String: Int] = [:]
+    /// Sizes (key + value bytes) of every *other* key; `nil` until measured.
+    private var otherKeyBytes: [String: Int]?
     private var writeInFlight = false
+    private var writeWaiters: [CheckedContinuation<Void, Never>] = []
+    /// How many pushes have waited behind another push (for tests).
+    private(set) var pushesThatWaited = 0
     /// Bumped by `resetForAccountChange()`; in-flight work compares it after every await.
     private var generation = 0
 
@@ -70,12 +75,13 @@ public actor SettingsSyncEngine {
 
     // MARK: Editing (in memory until the next push)
 
-    /// Sets a register-backed setting. Returns the timestamp the edit was issued at.
+    /// Sets a register-backed setting. Text is stored in Unicode Normalization Form C.
+    /// Returns the timestamp the edit was issued at.
     @discardableResult
     public func set(_ value: SettingValue, for field: FieldKey) throws(SyncError) -> HLCTimestamp {
         try requireKind(.register, for: field)
         let stamp = clock.tick(now: now())
-        merge(field, .register(LWWRegister(value: value, stamp: stamp)))
+        merge(field, .register(LWWRegister(value: value.normalized, stamp: stamp)))
         return stamp
     }
 
@@ -87,21 +93,21 @@ public actor SettingsSyncEngine {
         merge(field, .counter(current.adding(delta, by: node)))
     }
 
-    /// Adds `element` to a set-backed setting. Returns the timestamp of the add.
+    /// Adds `element` (normalised to NFC) to a set-backed setting. Returns the timestamp of the add.
     @discardableResult
     public func insert(_ element: String, into field: FieldKey) throws(SyncError) -> HLCTimestamp {
         try requireKind(.set, for: field)
-        try validate(element)
+        let element = try validated(element)
         let stamp = clock.tick(now: now())
         merge(field, .set(LWWElementSet().inserting(element, at: stamp)))
         return stamp
     }
 
-    /// Removes `element` from a set-backed setting. Returns the timestamp of the remove.
+    /// Removes `element` (normalised to NFC) from a set-backed setting. Returns the timestamp.
     @discardableResult
     public func remove(_ element: String, from field: FieldKey) throws(SyncError) -> HLCTimestamp {
         try requireKind(.set, for: field)
-        try validate(element)
+        let element = try validated(element)
         let stamp = clock.tick(now: now())
         merge(field, .set(LWWElementSet().removing(element, at: stamp)))
         return stamp
@@ -118,8 +124,10 @@ public actor SettingsSyncEngine {
         }
     }
 
-    private func validate(_ element: String) throws(SyncError) {
-        guard (1...64).contains(element.utf8.count) else { throw .invalidElement(element) }
+    private func validated(_ element: String) throws(SyncError) -> String {
+        let normalized = element.precomposedStringWithCanonicalMapping
+        guard (1...64).contains(normalized.utf8.count) else { throw .invalidElement(element) }
+        return normalized
     }
 
     // MARK: Sync
@@ -139,21 +147,22 @@ public actor SettingsSyncEngine {
     }
 
     /// Reads every shard, joins them into local state, and retires stale shards that a fresh
-    /// shard dominates.
+    /// shard dominates (only when the store reports its view as current).
     public func pull() async -> PullReport {
         let startGeneration = generation
         var events: [SyncEvent] = []
-        var shards: [ShardEnvelope] = []
+        var shards: [(envelope: ShardEnvelope, bytes: Data)] = []
         var ownOnCloud: ShardEnvelope?
         var ownKeyIsNewer = false
 
+        let viewIsCurrent = await store.viewIsCurrent()
         let sizes = await store.entrySizes()
         for key in sizes.keys.sorted() where ShardCodec.node(forKey: key) != nil {
             guard let data = await store.data(forKey: key) else { continue }
             switch ShardCodec.decode(data, key: key) {
             case let .shard(envelope):
                 if envelope.node == node { ownOnCloud = envelope }
-                shards.append(envelope)
+                shards.append((envelope, data))
             case let .newerFormat(version):
                 if key == ownKey { ownKeyIsNewer = true }
                 events.append(.unreadableShard(key: key, reason: .newerFormat(version)))
@@ -167,10 +176,12 @@ public actor SettingsSyncEngine {
         // No suspension from here until retirement: the merge below is atomic on the actor.
         let current = now()
         let horizon = Saturating.add(current, policy.maxAcceptedFutureMillis)
-        var accepted: [ShardEnvelope] = []
+        var accepted: [(envelope: ShardEnvelope, bytes: Data)] = []
         for shard in shards {
-            if let latest = shard.state.maxStamp, latest.wallMillis > horizon {
-                events.append(.unreadableShard(key: ShardCodec.key(for: shard.node), reason: .timestampsTooFarAhead))
+            // This install's own shard is always merged: it holds this install's own writes,
+            // and skipping it would let the next push overwrite them with less.
+            if shard.envelope.node != node, let latest = shard.envelope.state.maxStamp, latest.wallMillis > horizon {
+                events.append(.unreadableShard(key: ShardCodec.key(for: shard.envelope.node), reason: .timestampsTooFarAhead))
             } else {
                 accepted.append(shard)
             }
@@ -181,20 +192,29 @@ public actor SettingsSyncEngine {
         cloudOwnWrittenAt = ownOnCloud?.writtenAtMillis
         // An own key in a newer format stays "not loaded": edits and pushes keep refusing.
         ownKeyLoaded = !ownKeyIsNewer
-        let remote = accepted.reduce(SettingsState.empty) { $0.joined(with: $1.state) }
+        let remote = accepted.reduce(SettingsState.empty) { $0.joined(with: $1.envelope.state) }
         let before = state
         state = state.joined(with: remote)
         if let latest = remote.maxStamp { clock.observe(latest) }
         events += Self.mergeEvents(before: before, after: state)
         events += Self.skewEvents(in: remote, local: node, now: current, tolerance: policy.maxForwardSkewMillis)
 
-        let plan = Self.retirementPlan(shards: accepted, owner: node, now: current,
+        guard viewIsCurrent else {
+            return PullReport(shardsMerged: accepted.count, changed: state != before, events: events, abandoned: false)
+        }
+        let plan = Self.retirementPlan(shards: accepted.map(\.envelope), owner: node, now: current,
                                        staleAfterMillis: policy.staleAfterMillis)
+        let plannedBytes = Dictionary(accepted.map { ($0.envelope.node, $0.bytes) }, uniquingKeysWith: { first, _ in first })
         for retirement in plan {
             let key = ShardCodec.key(for: retirement.victim)
+            // Re-read just before deleting: if the victim has been rewritten since the plan was
+            // made, it is no longer the version the plan was checked against.
+            let latest = await store.data(forKey: key)
+            guard generation == startGeneration else { return Self.abandonedReport }
+            guard let latest, latest == plannedBytes[retirement.victim] else { continue }
             await store.removeValue(forKey: key)
             guard generation == startGeneration else { return Self.abandonedReport }
-            otherKeyBytes[key] = nil
+            otherKeyBytes?[key] = nil
             events.append(.retiredShard(node: retirement.victim, dominatedBy: retirement.dominator))
         }
 
@@ -202,22 +222,34 @@ public actor SettingsSyncEngine {
     }
 
     /// Writes this install's full state to its own key if the store does not already hold it,
-    /// or once the stored copy is older than half of `staleAfterMillis` (a heartbeat that keeps
-    /// an install in use from ever looking stale to its peers).
+    /// or once the stored copy is half way to stale (a heartbeat that keeps an install in use
+    /// from ever looking stale to its peers).
     ///
-    /// At most one write is in flight. A push that arrives while another is writing returns
-    /// `.coalesced`; the writing push loops until the store holds the state current at the time
-    /// it finishes, so every successive write contains the previous one.
+    /// Pushes are serialised. A push that finds another in flight waits for it to finish, then
+    /// runs its own check, so its outcome and any error describe the state current when it ran.
     @discardableResult
     public func push() async throws(SyncError) -> PushOutcome {
-        guard !writeInFlight else { return .coalesced }
+        while writeInFlight {
+            pushesThatWaited = Saturating.add(pushesThatWaited, 1)
+            await withCheckedContinuation { writeWaiters.append($0) }
+        }
         writeInFlight = true
-        defer { writeInFlight = false }
+        defer {
+            writeInFlight = false
+            let waiters = writeWaiters
+            writeWaiters.removeAll()
+            waiters.forEach { $0.resume() }
+        }
         let startGeneration = generation
 
         if !ownKeyLoaded {
             try await loadOwnShard()
             guard generation == startGeneration else { return .withdrawnAfterAccountChange }
+        }
+        if otherKeyBytes == nil {
+            let sizes = await store.entrySizes()
+            guard generation == startGeneration else { return .withdrawnAfterAccountChange }
+            otherKeyBytes = sizes.filter { $0.key != ownKey }
         }
 
         var heartbeatDue = ownShardIsAgeing
@@ -234,12 +266,13 @@ public actor SettingsSyncEngine {
             } catch {
                 throw .encodingFailed
             }
+            let others = otherKeyBytes ?? [:]
             let ownBytes = Saturating.add(ownKey.utf8.count, data.count)
-            let projectedBytes = otherKeyBytes.values.reduce(ownBytes, Saturating.add)
+            let projectedBytes = others.values.reduce(ownBytes, Saturating.add)
             guard projectedBytes <= policy.quota.usableBytes else {
                 throw .quotaExceeded(projectedBytes: projectedBytes, limitBytes: policy.quota.usableBytes)
             }
-            let projectedKeys = Saturating.add(otherKeyBytes.count, 1)
+            let projectedKeys = Saturating.add(others.count, 1)
             guard projectedKeys <= policy.quota.maxKeys else {
                 throw .keyLimitExceeded(projectedKeys: projectedKeys, limitKeys: policy.quota.maxKeys)
             }
@@ -260,12 +293,16 @@ public actor SettingsSyncEngine {
 
     /// Reads this install's own key and joins it into memory, so edits build on what the install
     /// already wrote. Call at launch (or call `pull()`, which does this and more) before editing;
-    /// edits throw `SyncError.notLoaded` until one of them has run. Throws
-    /// `ownShardWrittenByNewerVersion` if the key holds a newer format, which the engine will
-    /// neither merge nor overwrite.
+    /// edits throw `SyncError.notLoaded` until one of them has run.
+    ///
+    /// Throws `ownShardWrittenByNewerVersion` if the key holds a newer format, which the engine
+    /// will neither merge nor overwrite, and `accountChanged` if `resetForAccountChange()` ran
+    /// while it was reading.
     public func load() async throws(SyncError) {
         guard !ownKeyLoaded else { return }
+        let startGeneration = generation
         try await loadOwnShard()
+        guard generation == startGeneration else { throw .accountChanged }
     }
 
     private func loadOwnShard() async throws(SyncError) {
@@ -294,17 +331,17 @@ public actor SettingsSyncEngine {
         return Saturating.subtract(now(), writtenAt) > policy.staleAfterMillis / 2
     }
 
-    /// Call when the iCloud account changes, then `pull()`. Drops all local state so the previous
-    /// account's settings are never written into the new account. Pulls and pushes already in
-    /// flight notice the change after their next await: a pull discards what it read and stops
-    /// retiring, and a push deletes the key it just wrote.
+    /// Call when the iCloud account changes, then `sync()`. Drops all local state so the previous
+    /// account's settings are never written into the new account. Work already in flight notices
+    /// the change after its next await: a pull discards what it read and stops retiring, a push
+    /// deletes the key it just wrote, and `load()` throws `accountChanged`.
     public func resetForAccountChange() {
         generation = Saturating.add(generation, 1)
         state = .empty
         cloudOwnState = nil
         cloudOwnWrittenAt = nil
         ownKeyLoaded = false
-        otherKeyBytes = [:]
+        otherKeyBytes = nil
     }
 
     // MARK: Pure policy (internal for tests)
@@ -318,9 +355,9 @@ public actor SettingsSyncEngine {
 
     /// Which shards to delete. A shard is retired only if it is stale, is not the owner's, and a
     /// *fresh* shard dominates it. Fresh and stale are judged against the same `now`, so every
-    /// dominator was written later than its victim: deletions made by any number of devices,
-    /// whatever their clocks, cannot form a cycle, and the latest write holding a given piece of
-    /// information is never deleted.
+    /// dominator was written later than its victim: deletions planned from one view by any
+    /// number of devices, whatever their clocks, cannot form a cycle, and the latest write
+    /// holding a given piece of information is never deleted.
     static func retirementPlan(shards: [ShardEnvelope], owner: NodeID, now: Int64,
                                staleAfterMillis: Int64) -> [Retirement] {
         func isStale(_ shard: ShardEnvelope) -> Bool {

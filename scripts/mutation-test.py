@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mutation check: break the library one load-bearing line at a time and require the test suite
+"""Mutation check: break the library one load-bearing change at a time and require the test suite
 to fail for every mutant. Run from the package root: python3 scripts/mutation-test.py
 
 Each mutant is applied to a scratch copy of the package, so the working tree is never modified.
@@ -8,6 +8,7 @@ counted as killed. Exit status is non-zero if any mutant survives or fails to co
 """
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -54,8 +55,27 @@ MUTANTS = [
     ("SettingsSyncEngine.swift",
      "        guard generation == startGeneration else { return Self.abandonedReport }\n\n        // No suspension",
      "\n        // No suspension", "pull merges what it read from the previous account"),
-    ("SettingsSyncEngine.swift", "guard !writeInFlight else { return .coalesced }", "",
+    ("SettingsSyncEngine.swift", "while writeInFlight {", "while false {",
      "writes are no longer serialised"),
+    ("SettingsSyncEngine.swift", "if shard.envelope.node != node, let latest = shard.envelope.state.maxStamp",
+     "if let latest = shard.envelope.state.maxStamp", "the install's own far-future shard is skipped"),
+    ("SettingsSyncEngine.swift", "guard viewIsCurrent else {", "guard true else {",
+     "retires from a view that is not current"),
+    ("SettingsSyncEngine.swift", "guard let latest, latest == plannedBytes[retirement.victim] else { continue }",
+     "guard latest != nil else { continue }", "deletes a victim rewritten since the plan"),
+    ("SettingsSyncEngine.swift",
+     "            await store.removeValue(forKey: key)\n            guard generation == startGeneration else { return Self.abandonedReport }\n",
+     "            await store.removeValue(forKey: key)\n", "retirement ignores an account change"),
+    ("SettingsSyncEngine.swift",
+     "            try await loadOwnShard()\n            guard generation == startGeneration else { return .withdrawnAfterAccountChange }\n",
+     "            try await loadOwnShard()\n", "push continues after its load spanned an account change"),
+    ("SettingsSyncEngine.swift",
+     "        let data = await store.data(forKey: ownKey)\n        guard generation == startGeneration else { return }\n",
+     "        let data = await store.data(forKey: ownKey)\n", "load keeps the old account's shard"),
+    ("SettingsSyncEngine.swift", "        ownKeyLoaded = false\n        otherKeyBytes = nil", "        otherKeyBytes = nil",
+     "account change does not require a new load"),
+    ("SettingsSyncEngine.swift", "LWWRegister(value: value.normalized, stamp: stamp)", "LWWRegister(value: value, stamp: stamp)",
+     "text is not normalised"),
     ("SettingsSyncEngine.swift", "guard ownKeyLoaded else { throw .notLoaded }", "",
      "edits accepted before the install's own shard is read"),
     ("SettingsSyncEngine.swift", "            case let .shard(envelope):\n                state = state.joined(with: envelope.state)\n                if let latest",
@@ -86,8 +106,16 @@ def builds(root: str) -> bool:
 
 
 def run_tests(root: str) -> bool:
-    result = subprocess.run(["swift", "test", "--skip-build"], cwd=root, capture_output=True, text=True)
-    return result.returncode == 0
+    """True if the suite passes. A suite that hangs past the timeout counts as failing: some
+    mutants make a test wait forever on a store operation that never completes."""
+    process = subprocess.Popen(["swift", "test", "--skip-build"], cwd=root, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        return process.wait(timeout=240) == 0
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)  # the test runner and every child it started
+        process.wait()
+        return False
 
 
 def main() -> int:

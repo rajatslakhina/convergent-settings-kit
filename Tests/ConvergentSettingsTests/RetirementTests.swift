@@ -148,6 +148,12 @@ final class RetirementTests: XCTestCase {
         let server = await fleet.cloud.serverSnapshot()
         XCTAssertNotNil(server[ShardCodec.key(for: nodeID("P"))])
         XCTAssertNotNil(server[ShardCodec.key(for: nodeID("Q"))])
+
+        // Positive control: once P's heartbeat makes it fresh, P does retire Q's dominated shard,
+        // so the assertions above are not just "retirement never runs".
+        _ = try await fleet.engine("P").push()
+        let after = try await fleet.engine("P").pull()
+        XCTAssertEqual(after.events, [.retiredShard(node: nodeID("Q"), dominatedBy: nodeID("P"))])
     }
 
     func testAnEngineRetiresAnAbandonedInstallAndKeepsItsSettings() async throws {

@@ -2,7 +2,9 @@
 
 **iCloud key-value storage keeps whichever write arrived last, per key. If your app syncs settings under one key, a user who switches to dark mode on their iPhone on the train and turns on mention alerts on their iPad at home loses one of those edits, and nothing tells them.**
 
-ConvergentSettings is a Swift 6 library that makes settings sync across a user's devices converge without losing edits, using only `NSUbiquitousKeyValueStore`. There is no server and no CloudKit schema. Each install writes only its own key, every merge is a join (a merge that gives the same result in any order), and stale keys are deleted only when a recently written key already contains everything in them.
+ConvergentSettings is a Swift 6 library that makes settings sync across a user's devices converge without the lost update of a shared key, using only `NSUbiquitousKeyValueStore`. There is no server and no CloudKit schema. Each install writes only its own key, and every merge is a join, a merge that gives the same result in any order. Stale keys are deleted only when a recently written key already contains everything in them. The *Honest limits* section lists the narrow cases where an edit can still be lost.
+
+The same pattern fits any small per-user state an app syncs without a backend: feature flags a user turned on, onboarding progress, or an in-app assistant's per-user preferences, such as its tone, the topics it may raise and which suggestions the user dismissed.
 
 **Demo app:** [convergent-settings-demo-app](https://github.com/rajatslakhina/convergent-settings-demo-app) runs the same offline scenarios both ways, one shared key against ConvergentSettings, on the iOS Simulator, with screenshots.
 
@@ -40,14 +42,23 @@ This library answers each one in code, and the tests check each answer.
 1. **One writer per key.** Install `A` writes only `cs.shard.A`, so the store's per-key last-writer-wins can never discard another install's edit. This holds as long as every install has its own `NodeID`. See *Usage* for where to keep it so that a restored backup does not clone it.
 2. **Shards hold the full state, and they only grow.** A shard is the install's whole merged state, not a delta.
    - A new engine must `load()` (or `pull()`) its own key before it accepts edits, so an app relaunch never writes less than its shard already held.
-   - `push()` allows at most one write at a time, and each write sends the state as it is at that moment.
+   - `push()` allows one write at a time. A push that finds another in flight waits for it, then writes whatever is still missing, so its outcome and any error are its own.
    - A test runs 60 concurrent edit-and-push tasks and checks that every recorded write contains the one before it.
 3. **Merge is a join.** Readers fold every shard with `joined(with:)`, which is commutative, associative and idempotent. Arrival order, duplicate reads and which device merges first cannot change the result.
-4. **Retire only what a fresh shard dominates.**
-   - A shard that has not been written for `staleAfterMillis` (30 days by default) may be deleted, but only if a *fresh* shard, written within that window, already contains all of it.
-   - Fresh and stale are judged against the same clock, so every dominator was written after its victim. Deletions made by any number of devices, whatever their clocks, cannot form a cycle, and the latest write holding a given piece of information is never deleted.
+4. **Retire only what a fresh shard dominates, from a current view.**
+   - A shard that has not been written for `staleAfterMillis` (30 days by default) may be deleted, but only if a *fresh* shard (written within that window) already contains all of it.
+   - The reader's store must also report its view as current, and the victim's bytes are re-read just before the delete and must be unchanged.
+   - Fresh and stale are judged against the same clock, so for deletions planned from the same view every dominator was written after its victim. Deletions cannot form a cycle, and the latest write holding a given piece of information is never deleted.
    - While an install keeps pushing, its engine rewrites its own shard once the shard is half way to stale, so installs in use never look stale.
-   - A test lets every device plan retirement from the same view, each with a different clock, applies all the deletions together, and requires that nothing is lost, on 1,000 generated shard sets.
+   - A test lets every device plan retirement from the same view, each with a different clock, applies all the deletions together, and requires that nothing is lost on 1,000 generated shard sets.
+
+   ```
+   shard     last written    holds            reader's view at day 40
+   ───────   ────────────    ─────────────    ─────────────────────────────────
+   Old iPad  day 0           {dark}           stale   ┐ dominated by iPhone → retired
+   iPhone    day 39          {dark, alerts}   fresh   ┘ (written later than its victim)
+   Mac       day 38          {dark, alerts}   fresh     never a victim while fresh
+   ```
 
 ### Merge types
 
@@ -68,8 +79,10 @@ import ConvergentSettings
 // for example a Keychain item with kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly.
 let store = UbiquitousShardStore()
 let engine = SettingsSyncEngine(node: installID, store: store)
+let changes = store.externalChanges()                // subscribe first, so nothing is missed
 
-// At launch: let iCloud catch up, then read this install's shard and everyone else's.
+// At launch: flag local changes for upload (the system decides when data actually moves),
+// then read this install's shard and everyone else's.
 await store.synchronize()
 await engine.sync()                                  // pull, then push; never throws
 
@@ -80,7 +93,7 @@ try await engine.increment(launchesKey)
 _ = try await engine.push()
 
 // On every external change.
-for await change in UbiquitousShardStore.externalChanges() {
+for await change in changes {
     if change.reason == .accountChange { await engine.resetForAccountChange() }
     let report = await engine.sync()
     report.pull.events.forEach(log)                  // overrides, skew, retirements
@@ -90,7 +103,15 @@ for await change in UbiquitousShardStore.externalChanges() {
 
 ## What the engine reports
 
-`pull()` returns a `PullReport`, and `sync()` returns it together with the push result, even when the push fails. Its `events` are the telemetry a team needs in production:
+`pull()` returns a `PullReport`, and `sync()` returns it together with the push result, even when the push fails. Here are the events from the demo app's conflict scenario, as its log shows them:
+
+```
+iPhone (offline): appearance = dark
+iPad (offline): appearance = light
+iPhone: appearance dark → light (newer edit from iPad)      ← .overridden, from the iPhone's pull
+```
+
+The `events` are the telemetry a team needs in production:
 
 - `overridden(field:previous:current:by:)`: a value this device was showing was replaced by a newer write. It is reported once, not on every pull.
 - `kindConflict(field:winner:)`: two app versions declared one key as different kinds. The higher kind wins everywhere, so devices still converge. It is reported only on a device that already held the field.
@@ -122,10 +143,14 @@ for await change in UbiquitousShardStore.externalChanges() {
 - **Edits live in memory until pushed.**
   - The store's on-device copy is the durable record. An edit made and not pushed before the app is killed is lost.
   - Edits throw `notLoaded` until the engine has read its own key.
+  - On real iCloud storage, `load()` reads the device's local copy. On a fresh device, or after a reinstall that kept its `NodeID`, the own key reads as absent until the first download. The load-before-edit guarantee then rests on how iCloud reconciles writes made before that download, which has not been tested.
+- **Uploads are system-controlled.** `push()` writes to the device's local store. iCloud decides when it uploads, and Apple documents the store as meant for small, infrequently changing data, so frequent writes may be throttled.
 - **One writer per key depends on the `NodeID` staying on one device.** If a backup restore or a device migration copies it to a second device that is still in use, both write one key. Keep it in storage that is not restored elsewhere.
-- **Retirement has one narrow race.**
-  - The setup: install X has been stale for 30 days in a reader's view. It comes back and writes a new shard. In the window between the reader's read and its delete, that new shard is deleted.
-  - X still holds the data in memory. It rewrites the shard on its next `pull()` and `push()`, and the data is lost only if X is killed before then.
+- **Retirement is safe only for deletions planned from a current view.**
+  - There is no compare-and-delete in the store. The real exposure runs from the reader's last view refresh until its delete reaches the server. A shard rewritten inside that window can be deleted.
+  - The engine narrows this window in two ways. It retires only when the store reports its view as current, and it re-reads each victim just before deleting it.
+  - `SimulatedKeyValueCloud` knows when a view is current. `UbiquitousShardStore` cannot know, so it uses a heuristic: it reports a current view only within 60 seconds of a server-change or initial-sync notification delivered through its `externalChanges()` stream. A store that cannot vouch for its view never retires.
+  - If a rewritten shard is deleted, its owner still holds the data in memory and rewrites it on its next `pull()` and `push()`. The data is lost only if the owner is killed before then.
 - **Account changes have narrow windows.**
   - `resetForAccountChange()` makes an in-flight pull discard what it read and stop retiring. It also makes an in-flight push delete the key it just wrote.
   - A delete issued just before the switch can still land in the new account.
@@ -134,7 +159,11 @@ for await change in UbiquitousShardStore.externalChanges() {
   - Once a newer version turns a register into a set (a higher kind), an older version's `set` on that key throws `kindMismatch`.
   - A new `SettingValue` or `FieldState` case must come with a `formatVersion` bump. Without one, older versions see the shard as corrupt: they leave it alone, but they don't merge it.
 - **Concurrent edits to the same setting are resolved, not merged.** Two devices editing one text field produce one winner.
-- **Clocks.** A device whose clock is up to 24 hours ahead wins concurrent edits until real time catches up, and is reported as `clockSkew`. A shard more than 24 hours ahead is not merged until then.
+- **Clocks.**
+  - A device whose clock is up to 24 hours ahead wins concurrent edits until real time catches up, and is reported as `clockSkew`.
+  - Another install's shard more than 24 hours ahead is not merged until then.
+  - An install always merges its own shard. If a user sets the clock far ahead, edits, and sets it back, nothing is lost, but peers hold back that install's shard until real time catches up.
+  - A shard *written* while its device's clock was far ahead counts as fresh until that time, so it is not retired before then.
 - **Smaller limits:**
   - Removed set elements are never garbage-collected.
   - Counters saturate at about ±9.2 × 10¹⁸.
@@ -144,11 +173,17 @@ for await change in UbiquitousShardStore.externalChanges() {
 ## Verification
 
 - **Build:** `swift build -Xswiftc -warnings-as-errors` is clean after `rm -rf .build`.
-- **Tests:** `swift test` runs 71 XCTest tests. They passed on 20 consecutive runs and under Thread Sanitizer, on macOS 27.2 with Xcode 27.2 (Swift 6.4.2).
+- **Tests:** `swift test` runs 79 XCTest tests. They passed on 20 consecutive runs and under Thread Sanitizer, on macOS 27.2 with Xcode 27.2 (Swift 6.4.2).
 - **The merge laws are tested on generated inputs, and the checker is tested against broken merges.** Each real join is checked on 2,000 generated triples. Separate tests feed the same checker a deliberately broken merge (a register that keeps itself on a tie, a counter that sums, a set that prefers the left side, a kind conflict that favours the receiver) and require it to fail.
-- **Convergence is checked against an oracle built from the operation log.** The oracle knows only the operations: the latest register write by timestamp, the sum of counter deltas, and the latest add or remove per element. Over 60 seeded random histories (offline periods, partial syncs, overlapping pull and push, app relaunches, and 31-day clock jumps that trigger retirement), every device must end with the oracle's values and with identical state.
-- **Retirement is checked for information loss.** On 1,000 generated shard sets, every device plans retirement from the same view with its own clock, and the join of what remains must equal the join of what was there. Two broken plans must fail the same check, including the rule v1.0.0 shipped with.
-- **Mutation check.** `scripts/mutation-test.py` applies 29 mutants, one at a time, to load-bearing code. Each mutant must compile, and the suite must fail for every one. CI runs it on every push to `main` and on every pull request.
+- **Convergence is checked against an oracle built from the operation log.**
+  - The oracle knows only the operations: the latest register write by timestamp, the sum of counter deltas, and the latest add or remove per element.
+  - The test runs 60 seeded random histories. They include per-device clocks up to a minute apart, offline periods, partial syncs, view refreshes without a pull, overlapping pull and push, app relaunches, and 31-day clock jumps that trigger retirement.
+  - Every device must end with the oracle's values and with identical state.
+- **Retirement is checked for information loss.**
+  - On 1,000 generated shard sets, every device plans retirement from the same view with its own clock. The join of what remains must equal the join of what was there.
+  - Two broken plans must fail the same check, including the rule v1.0.0 shipped with.
+  - Engine tests cover a reader whose view is behind the server, a victim rewritten between plan and delete, and an account change during retirement.
+- **Mutation check.** `scripts/mutation-test.py` applies 37 mutants, one at a time, to load-bearing code. Each mutant must compile, and the suite must fail for every one. CI runs it on every push to `main` and on every pull request.
 - **CI** (`.github/workflows/ci.yml`, [Actions](../../actions)) runs three jobs on `macos-26`: build and test with warnings as errors, the mutation check, and `xcodebuild` for `generic/platform=iOS Simulator`.
 
 ## Requirements
@@ -156,7 +191,7 @@ for await change in UbiquitousShardStore.externalChanges() {
 Swift 6.0 tools, iOS 17 or later, macOS 14 or later.
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/convergent-settings-kit.git", from: "2.0.0")
+.package(url: "https://github.com/rajatslakhina/convergent-settings-kit.git", from: "3.0.0")
 ```
 
 ## License

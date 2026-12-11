@@ -99,15 +99,25 @@ final class CodecTests: XCTestCase {
         var fields: [FieldKey: FieldState] = [:]
         fields.reserveCapacity(64)
         let stamp = HLCTimestamp(wallMillis: 1, counter: 0, node: nodeID("A"))
-        for raw in ["zulu", "mike", "alpha", "kilo", "bravo"] {
+        let names = ["zulu", "mike", "alpha", "kilo", "bravo", "yankee", "echo", "lima", "golf", "xray", "delta", "oscar", "papa", "hotel"]
+        for raw in names {
             fields[fieldKey(raw)] = .register(LWWRegister(value: .bool(true), stamp: stamp))
         }
         let data = try ShardCodec.encode(ShardEnvelope(node: nodeID("A"), writtenAtMillis: 1, state: SettingsState(fields: fields)))
         let json = try XCTUnwrap(String(data: data, encoding: .utf8))
-        let positions = try ["alpha", "bravo", "kilo", "mike", "zulu"].map { name in
+        // 14 keys: an unsorted encoder matches sorted order by chance about once in 8.7e10 runs.
+        let positions = try names.sorted().map { name in
             try XCTUnwrap(json.range(of: "\"\(name)\"")?.lowerBound)
         }
         XCTAssertEqual(positions, positions.sorted())
+    }
+
+    func testTextOrderAgreesWithEqualityForCanonicallyEquivalentStrings() {
+        let composed = SettingValue.text("Caf\u{E9}")
+        let decomposed = SettingValue.text("Cafe\u{301}")
+        XCTAssertEqual(composed, decomposed)
+        XCTAssertFalse(composed < decomposed)
+        XCTAssertFalse(decomposed < composed)
     }
 
     func testRoundTripPreservesEveryKindOfField() throws {

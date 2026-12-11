@@ -39,9 +39,19 @@ public enum SettingValue: Hashable, Comparable, Sendable, Codable, CustomStringC
         switch (lhs, rhs) {
         case let (.bool(left), .bool(right)): return !left && right
         case let (.integer(left), .integer(right)): return left < right
-        case let (.text(left), .text(right)): return Array(left.utf8).lexicographicallyPrecedes(Array(right.utf8))
+        // Compare the NFC bytes, so the order agrees with String's `==`, which treats canonically
+        // equivalent strings (NFC and NFD forms of "é") as equal.
+        case let (.text(left), .text(right)):
+            return Array(left.precomposedStringWithCanonicalMapping.utf8)
+                .lexicographicallyPrecedes(Array(right.precomposedStringWithCanonicalMapping.utf8))
         default: return lhs.rank < rhs.rank
         }
+    }
+
+    /// Text in Unicode Normalization Form C; other values unchanged.
+    public var normalized: SettingValue {
+        if case let .text(value) = self { return .text(value.precomposedStringWithCanonicalMapping) }
+        return self
     }
 
     public var description: String {
