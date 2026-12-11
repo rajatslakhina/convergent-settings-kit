@@ -133,7 +133,7 @@ The `events` are the telemetry a team needs in production:
 - `unreadableShard(key:reason:)`: a shard this version will not merge right now. It is in a newer format, corrupt, or (for another install's shard) carries timestamps more than 24 hours in the future.
   - Another install's unreadable shard is left in place and never retired.
   - A far-future one is merged once real time catches up.
-  - This install's own corrupt key is replaced by its next push.
+  - This install's own corrupt key is replaced by its next write. An install with no settings yet writes nothing, so the key stays until it does.
 - `retiredShard(node:dominatedBy:)`: a stale install's key was deleted because a fresh shard already contained all of it.
 
 ## Trade-offs and rejected alternatives
@@ -222,7 +222,7 @@ The `events` are the telemetry a team needs in production:
 iOS 17 or later, macOS 14 or later. The manifest declares swift-tools-version 6.0, but the package has only been built and tested with Swift 6.4.2 (Xcode 27.2), plus the default Xcode on GitHub's `macos-26` runner. The CI log's *Toolchain* step shows which one that is.
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/convergent-settings-kit.git", from: "3.0.6")
+.package(url: "https://github.com/rajatslakhina/convergent-settings-kit.git", from: "3.0.7")
 ```
 
 ## License

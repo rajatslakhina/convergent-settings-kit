@@ -93,7 +93,8 @@ public enum SyncEvent: Sendable, Equatable {
     /// A shard this version does not merge now: newer format, corrupt, or (another install's)
     /// carrying timestamps beyond `maxAcceptedFutureMillis`. Another install's unreadable shard is
     /// left in place and never retired; a far-future one is merged once real time catches up.
-    /// This install's own corrupt key is replaced by its next push.
+    /// This install's own corrupt key is replaced by its next write (an install with no
+    /// settings yet writes nothing, so the key stays until it does).
     case unreadableShard(key: String, reason: UnreadableReason)
     /// A stale shard was deleted because a live shard already contained all of it.
     case retiredShard(node: NodeID, dominatedBy: NodeID)
