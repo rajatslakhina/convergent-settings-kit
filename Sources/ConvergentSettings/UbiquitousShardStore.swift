@@ -24,16 +24,15 @@ public actor UbiquitousShardStore: ShardStore {
 
     /// A heuristic, because iCloud exposes no "your copy is current" signal: `true` only within
     /// `freshnessWindow` of a `.serverChange` or `.initialSync` notification delivered through
-    /// this store's `externalChanges()` stream. Retirement therefore runs only right after the
-    /// system has just downloaded changes, and never on a device that has not heard from iCloud.
+    /// this store's `externalChanges()` stream, and never after an `.accountChange` until the next
+    /// such notification. Retirement therefore runs only right after the system has downloaded
+    /// changes, and never on a device that has not heard from iCloud.
     public func viewIsCurrent() -> Bool {
         guard let lastDownload else { return false }
         return Date().timeIntervalSince(lastDownload) <= freshnessWindow
     }
 
-    private func noteDownload() {
-        lastDownload = Date()
-    }
+
 
     public func data(forKey key: String) -> Data? {
         kvs.data(forKey: key)
@@ -88,29 +87,40 @@ public actor UbiquitousShardStore: ShardStore {
     /// previous account's settings are never written into the new account's store.
     public nonisolated func externalChanges() -> AsyncStream<ExternalChange> {
         AsyncStream { continuation in
+            // Notifications go through one ordered internal stream and one consumer task, so the
+            // freshness signal is updated in arrival order and an old account's server change can
+            // never be recorded after the account change that followed it.
+            let (raw, rawContinuation) = AsyncStream<ExternalChange>.makeStream()
             let token = NotificationCenter.default.addObserver(
                 forName: NSUbiquitousKeyValueStore.didChangeExternallyNotification,
                 object: NSUbiquitousKeyValueStore.default,
                 queue: nil
-            ) { [self] notification in
-                let change = ExternalChange(userInfo: notification.userInfo)
-                if change.reason == .serverChange || change.reason == .initialSync {
-                    // Recorded on the actor before the change is handed to the app, so a sync
-                    // started in response sees the fresh view.
-                    // Notifications are rare (one per download), so per-notification ordering of
-                    // these tasks does not matter: each one just triggers another sync.
-                    Task {
-                        await self.noteDownload()
-                        continuation.yield(change)
-                    }
-                } else {
+            ) { notification in
+                rawContinuation.yield(ExternalChange(userInfo: notification.userInfo))
+            }
+            let consumer = Task { [self] in
+                for await change in raw {
+                    await record(change)
                     continuation.yield(change)
                 }
+                continuation.finish()
             }
             let box = ObserverToken(token)
             continuation.onTermination = { _ in
                 NotificationCenter.default.removeObserver(box.token)
+                rawContinuation.finish()
+                consumer.cancel()
             }
+        }
+    }
+
+    /// A download makes the view current; an account change makes it unknown until the next
+    /// download notification.
+    private func record(_ change: ExternalChange) {
+        switch change.reason {
+        case .serverChange, .initialSync: lastDownload = Date()
+        case .accountChange: lastDownload = nil
+        case .quotaViolation, .unknown: break
         }
     }
 }

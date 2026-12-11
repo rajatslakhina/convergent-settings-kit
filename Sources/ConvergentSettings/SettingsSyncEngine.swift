@@ -23,7 +23,8 @@ import Foundation
 /// call is suspended (edits, other pulls) are never overwritten, because remote data is always
 /// *joined into* the current `state` rather than assigned over a snapshot taken before the await.
 /// Bookkeeping (what the engine believes its own key holds, other keys' sizes) may be refreshed
-/// from a read that a concurrent write has since overtaken; the only effect is a redundant write.
+/// from a read that a concurrent write has since overtaken; the effect is a redundant write. A
+/// pull waits for any push already writing, so it never reads a write that is being withdrawn.
 ///
 /// State is held in memory. The store's own on-device copy is the durable record, so an edit
 /// survives an app kill only once it has been pushed.
@@ -149,6 +150,9 @@ public actor SettingsSyncEngine {
     /// Reads every shard, joins them into local state, and retires stale shards that a fresh
     /// shard dominates (only when the store reports its view as current).
     public func pull() async -> PullReport {
+        // Let an in-flight push finish first, including a withdrawal after an account change,
+        // so this pull never reads a write that is about to be taken back.
+        await waitForWriter()
         let startGeneration = generation
         var events: [SyncEvent] = []
         var shards: [(envelope: ShardEnvelope, bytes: Data)] = []
@@ -279,8 +283,13 @@ public actor SettingsSyncEngine {
             await store.setData(data, forKey: ownKey)
 
             guard generation == startGeneration else {
-                // The write may have landed in the new account's store: take it back.
-                await store.removeValue(forKey: ownKey)
+                // The write may have landed in the new account's store: take it back, unless
+                // the key no longer holds exactly what this push wrote.
+                if await store.data(forKey: ownKey) == data {
+                    await store.removeValue(forKey: ownKey)
+                }
+                cloudOwnState = nil
+                cloudOwnWrittenAt = nil
                 return .withdrawnAfterAccountChange
             }
             cloudOwnState = snapshot
@@ -288,6 +297,13 @@ public actor SettingsSyncEngine {
             written = ownBytes
         }
         return written.map { .written(bytes: $0) } ?? .unchanged
+    }
+
+    /// Waits until no push is writing.
+    private func waitForWriter() async {
+        while writeInFlight {
+            await withCheckedContinuation { writeWaiters.append($0) }
+        }
     }
 
     /// Reads this install's own key and joins it into memory, so edits build on what the install

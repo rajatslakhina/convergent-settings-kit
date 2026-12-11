@@ -375,8 +375,10 @@ final class EngineGuardTests: XCTestCase {
     }
 
     func testAccountChangeDropsLocalStateAndRequiresANewLoad() async throws {
-        let engine = try await Fleet(["A"]).loaded().engine("A")
+        let fleet = try await Fleet(["A"]).loaded()
+        let engine = try fleet.engine("A")
         try await engine.set(.bool(true), for: appearance)
+        _ = try await engine.push()
         await engine.resetForAccountChange()
         let snapshot = await engine.snapshot
         XCTAssertEqual(snapshot, .empty)
@@ -386,12 +388,24 @@ final class EngineGuardTests: XCTestCase {
         } catch {
             XCTAssertEqual(error, .notLoaded)
         }
-        let outcome = try await engine.push()
-        XCTAssertEqual(outcome, .unchanged)
+        // Simulate the new account holding nothing under this install's key.
+        await fleet.cloud.store(for: "A").removeValue(forKey: ShardCodec.key(for: nodeID("A")))
+        try await engine.load()
+        try await engine.set(.bool(false), for: appearance)
+        guard case .written = try await engine.push() else {
+            return XCTFail("after a reset the engine must not believe its old shard is still stored")
+        }
     }
 
     func testAPushWhoseLoadSpansAnAccountChangeIsWithdrawnAndWritesNothing() async throws {
         let cloud = SimulatedKeyValueCloud()
+        let key = ShardCodec.key(for: nodeID("A"))
+        let old = SettingsSyncEngine(node: nodeID("A"), store: cloud.store(for: "A"))
+        try await old.load()
+        try await old.set(.text("before"), for: appearance)
+        _ = try await old.push()
+        let before = await cloud.serverSnapshot()
+
         let gate = BlockingStore(inner: cloud.store(for: "A"), blocking: .read)
         let engine = SettingsSyncEngine(node: nodeID("A"), store: gate)
         let push = Task { try await engine.push() }
@@ -400,8 +414,90 @@ final class EngineGuardTests: XCTestCase {
         await gate.open()
         let outcome = try await push.value
         XCTAssertEqual(outcome, .withdrawnAfterAccountChange)
+        let after = await cloud.serverSnapshot()
+        XCTAssertEqual(after[key], before[key], "nothing written, nothing deleted")
+    }
+
+    func testAPullAfterAnAccountChangeWaitsForTheWithdrawalAndSeesNoOldAccountData() async throws {
+        let cloud = SimulatedKeyValueCloud()
+        let gate = BlockingStore(inner: cloud.store(for: "A"), blocking: .write)
+        let engine = SettingsSyncEngine(node: nodeID("A"), store: gate)
+        try await engine.load()
+        try await engine.set(.text("old-account"), for: appearance)
+        let push = Task { try await engine.push() }
+        await waitUntil { await gate.isBlocked }   // the old account's write has landed
+        await engine.resetForAccountChange()
+        let pull = Task { await engine.pull() }    // the app's sync() after the switch
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        await gate.open()
+        _ = try await push.value
+        _ = await pull.value
+        let snapshot = await engine.snapshot
+        XCTAssertEqual(snapshot, .empty, "the new account must not inherit the withdrawn write")
+    }
+
+    func testAWithdrawalLeavesTheKeyAloneIfItNoLongerHoldsThisPushsBytes() async throws {
+        let cloud = SimulatedKeyValueCloud()
+        let key = ShardCodec.key(for: nodeID("A"))
+        let gate = BlockingStore(inner: cloud.store(for: "A"), blocking: .write)
+        let engine = SettingsSyncEngine(node: nodeID("A"), store: gate)
+        try await engine.load()
+        try await engine.set(.text("old-account"), for: appearance)
+        let push = Task { try await engine.push() }
+        await waitUntil { await gate.isBlocked }
+        let other = Data("written by someone else".utf8)
+        await cloud.store(for: "A").setData(other, forKey: key)
+        await engine.resetForAccountChange()
+        await gate.open()
+        let outcome = try await push.value
+        XCTAssertEqual(outcome, .withdrawnAfterAccountChange)
         let server = await cloud.serverSnapshot()
-        XCTAssertTrue(server.isEmpty)
+        XCTAssertEqual(server[key], other)
+    }
+
+    func testAPushBeforeAnyPullCountsOtherKeysBytes() async throws {
+        let cloud = SimulatedKeyValueCloud()
+        await cloud.store(for: "A").setData(Data(repeating: 0x41, count: 300), forKey: "app.otherKey")
+        let policy = SyncPolicy(quota: QuotaPolicy(maxTotalBytes: 400, maxKeys: 10, reservedBytes: 0),
+                                staleAfterMillis: 1_000, maxForwardSkewMillis: 1_000)
+        let engine = SettingsSyncEngine(node: nodeID("A"), store: cloud.store(for: "A"), policy: policy)
+        try await engine.load()
+        try await engine.set(.bool(true), for: appearance)  // the shard alone is well under 400 bytes
+        do {
+            try await engine.push()
+            XCTFail("expected quotaExceeded from the other key's bytes")
+        } catch {
+            guard case let .quotaExceeded(projected, limit) = error else { return XCTFail("\(error)") }
+            XCTAssertGreaterThan(projected, 300)
+            XCTAssertEqual(limit, 400)
+        }
+    }
+
+    func testARetirementWhoseReReadSpansAnAccountChangeDeletesNothing() async throws {
+        let cloud = SimulatedKeyValueCloud()
+        let clock = ManualClock(1_000_000)
+        let day: Int64 = 24 * 60 * 60 * 1000
+        let c = SettingsSyncEngine(node: nodeID("C"), store: cloud.store(for: "C"), now: clock.closure)
+        try await c.load()
+        try await c.set(.bool(true), for: appearance)
+        _ = try await c.push()
+        clock.advance(by: 31 * day)
+        let cKey = ShardCodec.key(for: nodeID("C"))
+        // Blocks the second armed read of C's key: the plan reads it once, the re-read is second.
+        let gate = BlockingStore(inner: cloud.store(for: "A"), blocking: .read, armed: false,
+                                 readKey: cKey, readOccurrence: 2)
+        let a = SettingsSyncEngine(node: nodeID("A"), store: gate, now: clock.closure)
+        await cloud.sync(device: "A")
+        _ = await a.sync()
+        await gate.arm()
+        let pull = Task { await a.pull() }
+        await waitUntil { await gate.isBlocked }
+        await a.resetForAccountChange()
+        await gate.open()
+        let report = await pull.value
+        XCTAssertTrue(report.abandoned)
+        let server = await cloud.serverSnapshot()
+        XCTAssertNotNil(server[cKey], "the victim must survive")
     }
 
     func testALoadThatSpansAnAccountChangeThrowsAndKeepsNothingFromTheOldAccount() async throws {

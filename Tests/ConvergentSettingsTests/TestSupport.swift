@@ -194,20 +194,32 @@ actor BlockingStore: ShardStore {
     private var waiting: CheckedContinuation<Void, Never>?
     private var hasBlocked = false
     private var armed: Bool
+    private let readKey: String?
+    private let readOccurrence: Int
+    private var armedReadsOfKey = 0
     private(set) var isBlocked = false
 
-    /// `armed: false` lets operations through until `arm()` is called.
-    init(inner: SimulatedDeviceStore, blocking: Operation, armed: Bool = true) {
+    /// `armed: false` lets operations through until `arm()` is called. For `.read`, `readKey` and
+    /// `readOccurrence` select which armed read of which key blocks (default: the first read).
+    init(inner: SimulatedDeviceStore, blocking: Operation, armed: Bool = true,
+         readKey: String? = nil, readOccurrence: Int = 1) {
         self.inner = inner
         blocked = blocking
         self.armed = armed
+        self.readKey = readKey
+        self.readOccurrence = readOccurrence
     }
 
     func arm() { armed = true }
 
-    /// Blocks the first matching operation after arming, only.
-    private func gate(_ operation: Operation) async {
+    /// Blocks one matching operation after arming, only.
+    private func gate(_ operation: Operation, key: String? = nil) async {
         guard armed, operation == blocked, !hasBlocked else { return }
+        if operation == .read, let readKey {
+            guard key == readKey else { return }
+            armedReadsOfKey += 1
+            guard armedReadsOfKey == readOccurrence else { return }
+        }
         hasBlocked = true
         await withCheckedContinuation { continuation in
             waiting = continuation
@@ -221,7 +233,7 @@ actor BlockingStore: ShardStore {
     }
 
     func data(forKey key: String) async -> Data? {
-        await gate(.read)
+        await gate(.read, key: key)
         return await inner.data(forKey: key)
     }
 
@@ -240,6 +252,12 @@ actor BlockingStore: ShardStore {
         let keys = await inner.allKeys()
         await gate(.keys)
         return keys
+    }
+
+    /// Sizes through the (possibly gated) key listing, without counting as reads.
+    func entrySizes() async -> [String: Int] {
+        _ = await allKeys()
+        return await inner.entrySizes()
     }
 
     func viewIsCurrent() async -> Bool { await inner.viewIsCurrent() }

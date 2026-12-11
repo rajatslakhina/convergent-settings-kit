@@ -4,7 +4,20 @@
 
 ConvergentSettings is a Swift 6 library that makes settings sync across a user's devices converge without the lost update of a shared key, using only `NSUbiquitousKeyValueStore`. There is no server and no CloudKit schema. Each install writes only its own key, and every merge is a join, a merge that gives the same result in any order. Stale keys are deleted only when a recently written key already contains everything in them. The *Honest limits* section lists the narrow cases where an edit can still be lost.
 
-The same pattern fits any small per-user state an app syncs without a backend: feature flags a user turned on, onboarding progress, or an in-app assistant's per-user preferences, such as its tone, the topics it may raise and which suggestions the user dismissed.
+The same pattern fits any small per-user state an app syncs without a backend: feature flags a user turned on, onboarding progress, or an on-device assistant's per-user memory and preferences.
+
+The assistant case is where it matters most. If a user tells the assistant on their iPad "stop suggesting workouts" and changes its tone on their iPhone, a lost update means it quietly ignores something the user said. Joins keep both instructions. The `overridden` event tells you when one instruction really did replace another, which you need before you can say the assistant respects what users tell it.
+
+| One shared key: 1 of 3 offline edits survive | ConvergentSettings: 3 of 3 survive |
+|---|---|
+| <img src="https://raw.githubusercontent.com/rajatslakhina/convergent-settings-demo-app/main/Demo/Screenshots/one-shared-key.png" width="300" alt="1 of 3 offline edits survived"> | <img src="https://raw.githubusercontent.com/rajatslakhina/convergent-settings-demo-app/main/Demo/Screenshots/sharded.png" width="300" alt="3 of 3 offline edits survived"> |
+
+**What it guarantees:**
+- Edits to different settings on different devices all survive.
+- Concurrent edits to one setting resolve the same way on every device, and the losing device is told.
+- Old installs' keys are cleaned up without deleting anything a live install has not already copied.
+
+The exceptions are spelled out under *Honest limits*.
 
 **Demo app:** [convergent-settings-demo-app](https://github.com/rajatslakhina/convergent-settings-demo-app) runs the same offline scenarios both ways, one shared key against ConvergentSettings, on the iOS Simulator, with screenshots.
 
@@ -116,17 +129,20 @@ The `events` are the telemetry a team needs in production:
 - `overridden(field:previous:current:by:)`: a value this device was showing was replaced by a newer write. It is reported once, not on every pull.
 - `kindConflict(field:winner:)`: two app versions declared one key as different kinds. The higher kind wins everywhere, so devices still converge. It is reported only on a device that already held the field.
 - `clockSkew(node:aheadByMillis:)`: merged state carries a timestamp from that install more than 5 minutes ahead of this device's clock.
-- `unreadableShard(key:reason:)`: a shard this version will not merge, because it is in a newer format, corrupt, or (for another install's shard) carries timestamps more than 24 hours in the future. It is left in place, and it is never merged or retired.
+- `unreadableShard(key:reason:)`: a shard this version will not merge right now. It is in a newer format, corrupt, or (for another install's shard) carries timestamps more than 24 hours in the future.
+  - Another install's unreadable shard is left in place and never retired.
+  - A far-future one is merged once real time catches up.
+  - This install's own corrupt key is replaced by its next push.
 - `retiredShard(node:dominatedBy:)`: a stale install's key was deleted because a fresh shard already contained all of it.
 
 ## Trade-offs and rejected alternatives
 
 - **One shared key, replaced on read.** This is the simplest approach, and it loses concurrent edits. `testOneSharedKeyLosesAConcurrentEditUnderTheSameCloudModel` shows it under the same cloud model the convergence tests use.
-- **One shared key, merged on read and written back.** This converges only if every device that lost a write race survives to merge and write again. An install that uploads an edit and is then deleted, or never comes back online, loses it. Every device also keeps rewriting the same key. With shards, an edit is in the store for good once its upload lands.
+- **One shared key, merged on read and written back.** This converges only if every device that lost a write race survives to merge and write again. An install that uploads an edit and is then deleted, or never comes back online, loses it. Every device also keeps rewriting the same key. With shards, an edit stays in the store once its upload lands, except in the narrow retirement and account-switch windows described under *Honest limits*.
 - **One key per setting.** This still loses one of two concurrent edits to the same key, it cannot merge counters or sets, and it spends the 1,024-key budget on settings instead of installs.
 - **An operation log (deltas).** Every reader would need ordering, and without a server it can't compact safely. Full-state shards trade bytes for provable retirement.
 - **Version vectors on every register.** These detect true concurrency, but put per-install metadata on every setting. A hybrid logical clock respects causality with constant metadata per register. The cost: when two edits to the same setting really are concurrent, one wins (deterministically), and the losing device gets an `overridden` event. Counters still keep one entry per install (see *Honest limits*).
-- **An add-wins observed-remove set (OR-Set/ORSWOT).** It needs no tombstones, but carries more metadata per element. The LWW element set keeps a tombstone per element ever removed, so its size is bounded by the number of distinct elements, not by the number of edits.
+- **An add-wins observed-remove set (ORSWOT).** It needs no tombstones, but carries a version vector plus dots per element. A classic OR-Set keeps tombstones of removed tags. The LWW element set keeps a tombstone per element ever removed, so its size is bounded by the number of distinct elements, not by the number of edits.
 - **CloudKit.** This is the right tool past 1 MB or for user content. For a few kilobytes of settings, key-value storage is already synced, needs no schema, and works without a CloudKit container.
 
 ## Honest limits
@@ -149,7 +165,7 @@ The `events` are the telemetry a team needs in production:
 - **Retirement is safe only for deletions planned from a current view.**
   - There is no compare-and-delete in the store. The real exposure runs from the reader's last view refresh until its delete reaches the server. A shard rewritten inside that window can be deleted.
   - The engine narrows this window in two ways. It retires only when the store reports its view as current, and it re-reads each victim just before deleting it.
-  - `SimulatedKeyValueCloud` knows when a view is current. `UbiquitousShardStore` cannot know, so it uses a heuristic: it reports a current view only within 60 seconds of a server-change or initial-sync notification delivered through its `externalChanges()` stream. A store that cannot vouch for its view never retires.
+  - `SimulatedKeyValueCloud` knows when a view is current. `UbiquitousShardStore` cannot know, so it uses a heuristic. It reports a current view only within 60 seconds of a server-change or initial-sync notification delivered through its `externalChanges()` stream, and never after an account change until the next such notification. A store that cannot vouch for its view never retires.
   - If a rewritten shard is deleted, its owner still holds the data in memory and rewrites it on its next `pull()` and `push()`. The data is lost only if the owner is killed before then.
 - **Account changes have narrow windows.**
   - `resetForAccountChange()` makes an in-flight pull discard what it read and stop retiring. It also makes an in-flight push delete the key it just wrote.
@@ -160,9 +176,11 @@ The `events` are the telemetry a team needs in production:
   - A new `SettingValue` or `FieldState` case must come with a `formatVersion` bump. Without one, older versions see the shard as corrupt: they leave it alone, but they don't merge it.
 - **Concurrent edits to the same setting are resolved, not merged.** Two devices editing one text field produce one winner.
 - **Clocks.**
-  - A device whose clock is up to 24 hours ahead wins concurrent edits until real time catches up, and is reported as `clockSkew`.
+  - A device whose clock is up to 24 hours ahead wins concurrent edits until real time catches up. When it is more than 5 minutes ahead, it is reported as `clockSkew`.
   - Another install's shard more than 24 hours ahead is not merged until then.
-  - An install always merges its own shard. If a user sets the clock far ahead, edits, and sets it back, nothing is lost, but peers hold back that install's shard until real time catches up.
+  - An install always merges its own shard. Suppose a user sets the clock far ahead, edits, and sets it back. Nothing that install wrote is lost, but its later edits carry far-future timestamps too.
+    - Peers ignore that install until real time reaches those timestamps, so the devices disagree in the meantime.
+    - Once its shard is merged, its values override edits made elsewhere in that period.
   - A shard *written* while its device's clock was far ahead counts as fresh until that time, so it is not retired before then.
 - **Smaller limits:**
   - Removed set elements are never garbage-collected.
@@ -173,7 +191,7 @@ The `events` are the telemetry a team needs in production:
 ## Verification
 
 - **Build:** `swift build -Xswiftc -warnings-as-errors` is clean after `rm -rf .build`.
-- **Tests:** `swift test` runs 79 XCTest tests. They passed on 20 consecutive runs and under Thread Sanitizer, on macOS 27.2 with Xcode 27.2 (Swift 6.4.2).
+- **Tests:** `swift test` runs 83 XCTest tests. They passed on 20 consecutive runs and under Thread Sanitizer, on macOS 27.2 with Xcode 27.2 (Swift 6.4.2).
 - **The merge laws are tested on generated inputs, and the checker is tested against broken merges.** Each real join is checked on 2,000 generated triples. Separate tests feed the same checker a deliberately broken merge (a register that keeps itself on a tie, a counter that sums, a set that prefers the left side, a kind conflict that favours the receiver) and require it to fail.
 - **Convergence is checked against an oracle built from the operation log.**
   - The oracle knows only the operations: the latest register write by timestamp, the sum of counter deltas, and the latest add or remove per element.
@@ -183,15 +201,15 @@ The `events` are the telemetry a team needs in production:
   - On 1,000 generated shard sets, every device plans retirement from the same view with its own clock. The join of what remains must equal the join of what was there.
   - Two broken plans must fail the same check, including the rule v1.0.0 shipped with.
   - Engine tests cover a reader whose view is behind the server, a victim rewritten between plan and delete, and an account change during retirement.
-- **Mutation check.** `scripts/mutation-test.py` applies 37 mutants, one at a time, to load-bearing code. Each mutant must compile, and the suite must fail for every one. CI runs it on every push to `main` and on every pull request.
+- **Mutation check.** `scripts/mutation-test.py` applies 42 mutants, one at a time, to load-bearing code. Each mutant must compile, and the suite must fail for every one. It prints the commit and toolchain it ran on. The last local run killed 42 of 42 (see the v3.0.2 release notes). The CI job that runs it on every push to `main` and on every pull request is linked below.
 - **CI** (`.github/workflows/ci.yml`, [Actions](../../actions)) runs three jobs on `macos-26`: build and test with warnings as errors, the mutation check, and `xcodebuild` for `generic/platform=iOS Simulator`.
 
 ## Requirements
 
-Swift 6.0 tools, iOS 17 or later, macOS 14 or later.
+iOS 17 or later, macOS 14 or later. The manifest declares swift-tools-version 6.0, but the package has only been built and tested with Swift 6.4.2 (Xcode 27.2), plus the default Xcode on GitHub's `macos-26` runner. The CI log's *Toolchain* step shows which one that is.
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/convergent-settings-kit.git", from: "3.0.1")
+.package(url: "https://github.com/rajatslakhina/convergent-settings-kit.git", from: "3.0.2")
 ```
 
 ## License

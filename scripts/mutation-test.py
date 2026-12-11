@@ -50,12 +50,12 @@ MUTANTS = [
      "push writes only heartbeats, never changes"),
     ("SettingsSyncEngine.swift", "return Saturating.subtract(now(), writtenAt) > policy.staleAfterMillis / 2",
      "return false", "no heartbeat: a quiet install's shard goes stale"),
-    ("SettingsSyncEngine.swift", "                await store.removeValue(forKey: ownKey)\n                return .withdrawnAfterAccountChange",
-     "                return .withdrawnAfterAccountChange", "in-flight write is not withdrawn on account change"),
+    ("SettingsSyncEngine.swift", "                    await store.removeValue(forKey: ownKey)\n", "",
+     "in-flight write is not withdrawn on account change"),
     ("SettingsSyncEngine.swift",
      "        guard generation == startGeneration else { return Self.abandonedReport }\n\n        // No suspension",
      "\n        // No suspension", "pull merges what it read from the previous account"),
-    ("SettingsSyncEngine.swift", "while writeInFlight {", "while false {",
+    ("SettingsSyncEngine.swift", "while writeInFlight {\n            pushesThatWaited", "while false {\n            pushesThatWaited",
      "writes are no longer serialised"),
     ("SettingsSyncEngine.swift", "if shard.envelope.node != node, let latest = shard.envelope.state.maxStamp",
      "if let latest = shard.envelope.state.maxStamp", "the install's own far-future shard is skipped"),
@@ -74,6 +74,18 @@ MUTANTS = [
      "        let data = await store.data(forKey: ownKey)\n", "load keeps the old account's shard"),
     ("SettingsSyncEngine.swift", "        ownKeyLoaded = false\n        otherKeyBytes = nil", "        otherKeyBytes = nil",
      "account change does not require a new load"),
+    ("SettingsSyncEngine.swift",
+     "let sizes: [String: Int]? = otherKeyBytes == nil ? await store.entrySizes() : nil",
+     "let sizes: [String: Int]? = nil", "a push before any pull ignores other keys"),
+    ("SettingsSyncEngine.swift", "let projectedBytes = others.values.reduce(ownBytes, Saturating.add)",
+     "let projectedBytes = ownBytes", "other keys' bytes left out of the quota"),
+    ("SettingsSyncEngine.swift",
+     "            let latest = await store.data(forKey: key)\n            guard generation == startGeneration else { return Self.abandonedReport }\n",
+     "            let latest = await store.data(forKey: key)\n", "retirement re-read ignores an account change"),
+    ("SettingsSyncEngine.swift", "if await store.data(forKey: ownKey) == data {", "if true {",
+     "withdrawal deletes whatever the key holds"),
+    ("SettingsSyncEngine.swift", "        await waitForWriter()\n        let startGeneration = generation",
+     "        let startGeneration = generation", "a pull reads a write that is being withdrawn"),
     ("SettingsSyncEngine.swift", "LWWRegister(value: value.normalized, stamp: stamp)", "LWWRegister(value: value, stamp: stamp)",
      "text is not normalised"),
     ("SettingsSyncEngine.swift", "guard ownKeyLoaded else { throw .notLoaded }", "",
@@ -120,6 +132,10 @@ def run_tests(root: str) -> bool:
 
 def main() -> int:
     here = os.getcwd()
+    head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    version = subprocess.run(["swift", "--version"], capture_output=True, text=True).stdout.strip().splitlines()
+    print(f"commit: {head or 'unknown'}")
+    print(f"toolchain: {version[0] if version else 'unknown'}")
     survivors = []
     with tempfile.TemporaryDirectory() as scratch:
         root = os.path.join(scratch, "pkg")
