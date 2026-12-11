@@ -35,9 +35,10 @@ public struct SyncPolicy: Sendable, Equatable {
     /// A remote timestamp more than this far ahead of the local clock is reported as `clockSkew`.
     public let maxForwardSkewMillis: Int64
     /// A shard carrying any timestamp more than this far ahead of the local clock is not merged
-    /// (reported as `unreadableShard(.timestampsTooFarAhead)`), so one broken or hostile clock
-    /// cannot pin a setting or exhaust every device's hybrid logical clock. It is merged once
-    /// real time catches up.
+    /// (reported as `unreadableShard(.timestampsTooFarAhead)`), so one broken clock cannot pin a
+    /// register or set value, or exhaust every device's hybrid logical clock. It is merged once
+    /// real time catches up. This is not a defence against a hostile writer (counters carry no
+    /// timestamps, for one); see the README's *Honest limits*.
     public let maxAcceptedFutureMillis: Int64
 
     public static let `default` = SyncPolicy(

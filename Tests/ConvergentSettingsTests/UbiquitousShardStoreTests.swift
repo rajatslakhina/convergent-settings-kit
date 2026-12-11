@@ -63,8 +63,9 @@ final class UbiquitousFreshnessTests: XCTestCase {
         let name = NSUbiquitousKeyValueStore.didChangeExternallyNotification
         let object = NSUbiquitousKeyValueStore.default
         for round in 0..<200 {
-            // Posted together, before the app reads either: a per-notification task could
-            // record or deliver them out of order.
+            // Posted together, before the app reads either. Order holds by construction (one
+            // consumer task); this loop checks it only probabilistically, since a per-notification
+            // task design would usually, but not always, keep FIFO order too.
             center.post(name: name, object: object,
                         userInfo: [NSUbiquitousKeyValueStoreChangeReasonKey: NSUbiquitousKeyValueStoreServerChange])
             center.post(name: name, object: object,

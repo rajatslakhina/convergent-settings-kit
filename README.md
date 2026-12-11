@@ -158,7 +158,8 @@ The `events` are the telemetry a team needs in production:
   - Several devices growing at once can together pass the limit before any of them sees it.
 - **The `UbiquitousShardStore` adapter has not been run against a real iCloud account.**
   - It is compiled in CI.
-  - Its freshness signal (notification wiring and order, the 60-second monotonic window, and the reset on an account change) is unit-tested without touching iCloud data.
+  - Its freshness signal (the notification wiring, the 60-second monotonic window, and the reset on an account change) is unit-tested without touching iCloud data.
+  - Arrival order holds by construction: one consumer task handles every notification. A 200-round test checks it, but only probabilistically, and no mutant targets it.
   - All other behavioural tests, and the demo, use `SimulatedKeyValueCloud`, an in-process model of per-key last-writer-wins with offline devices.
 - **Edits live in memory until pushed.**
   - The store's on-device copy is the durable record. An edit made and not pushed before the app is killed is lost.
@@ -194,7 +195,11 @@ The `events` are the telemetry a team needs in production:
   - Removed set elements are never garbage-collected.
   - Counters saturate at about ±9.2 × 10¹⁸.
   - There are no floating-point values, because `NaN` is not equal to itself, which would break the merge laws.
-- **This is not a security boundary.** Anyone signed in to the iCloud account can write any key. A shard whose embedded node ID differs from the node ID in its key is rejected as corrupt, which stops accidents, not attacks.
+- **This is not a security boundary.**
+  - Anyone signed in to the iCloud account can write any key.
+  - A shard whose embedded node ID differs from the node ID in its key is rejected as corrupt, which stops accidents, not attacks.
+  - Counter tallies carry no timestamps, so the 24-hour horizon does not check them. A buggy or hostile writer can pin a counter, for example at its saturation value.
+  - A writer can also stamp every edit just under 24 hours ahead and keep winning concurrent edits.
 
 ## Verification
 
