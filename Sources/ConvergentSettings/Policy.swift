@@ -69,7 +69,8 @@ public enum SyncError: Error, Equatable, Sendable {
     /// The field already holds a different kind of state on this device.
     case kindMismatch(field: FieldKey, existing: FieldState.Kind, attempted: FieldState.Kind)
     /// Writing this shard would take the store past `QuotaPolicy.usableBytes`, as projected from
-    /// the key sizes this device saw at its last pull. Nothing was written.
+    /// the other keys' sizes this device last measured: at its last pull, or by the push itself
+    /// if it has not pulled since launch or since the last account change. Nothing was written.
     case quotaExceeded(projectedBytes: Int, limitBytes: Int)
     /// Writing this shard would take the store past `QuotaPolicy.maxKeys`. Nothing was written.
     case keyLimitExceeded(projectedKeys: Int, limitKeys: Int)

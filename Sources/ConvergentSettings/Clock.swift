@@ -1,7 +1,8 @@
 import Foundation
 
-/// Overflow-free arithmetic. Every place this library adds counters, byte totals or clock values
-/// goes through here, so no input reachable from the public API can trap.
+/// Overflow-free helpers. Arithmetic on counters, byte totals and clock values either goes
+/// through here or is guarded by an explicit bounds check next to it, so no input reachable
+/// from the public API can trap.
 enum Saturating {
     static func add(_ lhs: Int64, _ rhs: Int64) -> Int64 {
         let (result, overflow) = lhs.addingReportingOverflow(rhs)
