@@ -108,7 +108,11 @@ public struct PNCounter: JoinSemilattice, Codable {
             up = Saturating.add(up, tally.increments)
             down = Saturating.add(down, tally.decrements)
         }
-        return Saturating.subtract(Int64(clamping: up), Int64(clamping: down))
+        // Subtract the two totals in UInt64 first, so large increments and decrements cancel
+        // exactly before the result is clamped into Int64.
+        if up >= down { return Int64(clamping: up - down) }
+        let deficit = down - up
+        return deficit >= UInt64(1) << 63 ? .min : -Int64(deficit)
     }
 
     /// Adds `delta` to `node`'s own tally. A node's tally saturates at `UInt64.max` per direction.

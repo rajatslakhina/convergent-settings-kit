@@ -20,7 +20,9 @@ import Foundation
 ///    way to stale, so installs in use stay fresh.
 ///
 /// Actor reentrancy: every `await` in this type is either a store call or a wait for the push in
-/// flight; after each one the code re-checks `writeInFlight` or `generation`. Settings changes
+/// flight. After an await, and before using anything it read, the code re-checks `writeInFlight`
+/// or `generation` (a pull checks once, after all its reads; the withdrawal path after an
+/// account change is already abandoning its work, so it does not re-check). Settings changes
 /// made while a call is suspended (edits, other pulls) are never overwritten, because remote data is always
 /// *joined into* the current `state` rather than assigned over a snapshot taken before the await.
 /// Bookkeeping (what the engine believes its own key holds, other keys' sizes) may be refreshed
@@ -197,12 +199,16 @@ public actor SettingsSyncEngine {
         cloudOwnState = ownOnCloud?.state
         cloudOwnWrittenAt = ownOnCloud?.writtenAtMillis
         // An own key in a newer format stays "not loaded": edits and pushes keep refusing.
+        let wasLoaded = ownKeyLoaded
         ownKeyLoaded = !ownKeyIsNewer
         let remote = accepted.reduce(SettingsState.empty) { $0.joined(with: $1.envelope.state) }
         let before = state
         state = state.joined(with: remote)
         if let latest = remote.maxStamp { clock.observe(latest) }
-        events += Self.mergeEvents(before: before, after: state)
+        // On a first pull after a relaunch, this install's own values live in its shard, not
+        // in memory: compare against them so an override of this install's value is reported.
+        let eventBaseline = wasLoaded ? before : before.joined(with: ownOnCloud?.state ?? .empty)
+        events += Self.mergeEvents(before: eventBaseline, after: state)
         events += Self.skewEvents(in: remote, local: node, now: current, tolerance: policy.maxForwardSkewMillis)
 
         guard viewIsCurrent else {

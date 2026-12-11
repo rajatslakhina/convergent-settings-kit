@@ -85,7 +85,8 @@ public actor UbiquitousShardStore: ShardStore {
     }
 
     /// External change notifications, reduced to `Sendable` values. Create the stream before the
-    /// launch-time `synchronize()` and `sync()`, so no notification is missed.
+    /// launch-time `synchronize()` and `sync()`, so no notification is missed. Call this once per
+    /// store: the freshness signal behind `viewIsCurrent()` is ordered only within one stream.
     ///
     /// Call `SettingsSyncEngine.sync()` on `.serverChange` and `.initialSync`; treat
     /// `.quotaViolation` as a signal to inspect `SyncReport.push` and shrink the app's other keys;

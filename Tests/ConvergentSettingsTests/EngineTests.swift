@@ -382,6 +382,8 @@ final class EngineGuardTests: XCTestCase {
         try await engine.set(.bool(true), for: appearance)
         _ = try await engine.push()
         try fleet.clock("A").advance(by: 1_000_000)
+        // A rewrites its shard so it is fresh: retirement would be allowed if Z were readable.
+        _ = try await engine.push()
         let report = await engine.pull()
         XCTAssertEqual(report.events, [.unreadableShard(key: key, reason: .newerFormat(7))])
         let server = await fleet.cloud.serverSnapshot()
@@ -735,6 +737,33 @@ final class EngineGuardTests: XCTestCase {
         XCTAssertEqual(count, 1)
     }
 
+    func testAFirstPullAfterARelaunchReportsOverridesOfThisInstallsValues() async throws {
+        let fleet = try await Fleet(["A", "B"]).loaded()
+        let mode = fieldKey("mode")
+        let a = try fleet.engine("A")
+        try await a.set(.bool(true), for: appearance)
+        try await a.set(.text("light"), for: mode)
+        _ = try await a.push()
+        await fleet.cloud.sync(device: "A")
+        try fleet.clock("B").advance(by: 10)
+        let b = try fleet.engine("B")
+        try await b.set(.bool(false), for: appearance)
+        try await b.increment(mode)
+        _ = try await b.push()
+        await fleet.cloud.sync(device: "B")
+        await fleet.cloud.sync(device: "A")
+
+        // App relaunch on A: the new engine's first call is a pull, with nothing in memory yet.
+        let relaunched = SettingsSyncEngine(node: nodeID("A"), store: fleet.cloud.store(for: "A"),
+                                            now: try fleet.clock("A").closure)
+        let report = await relaunched.pull()
+        XCTAssertTrue(report.events.contains(.overridden(field: appearance, previous: .bool(true),
+                                                         current: .bool(false), by: nodeID("B"))),
+                      "got \(report.events)")
+        // A counter outranks a register in the kind order, so B's counter wins over A's text.
+        XCTAssertTrue(report.events.contains(.kindConflict(field: mode, winner: .counter)), "got \(report.events)")
+    }
+
     func testARelaunchedEngineKeepsCountingFromItsOwnTally() async throws {
         let cloud = SimulatedKeyValueCloud()
         let counter = fieldKey("count")
@@ -801,14 +830,21 @@ final class EngineGuardTests: XCTestCase {
     }
 
     func testAShardFromANewerVersionWithAnUnknownCaseIsCorruptAndLeftAlone() async throws {
-        let fleet = try await Fleet(["A"]).loaded()
+        let policy = SyncPolicy(quota: .iCloudKeyValueStore, staleAfterMillis: 10, maxForwardSkewMillis: 1_000)
+        let fleet = try await Fleet(["A"], policy: policy).loaded()
         let key = ShardCodec.key(for: nodeID("Z"))
         // formatVersion 1, but a FieldState case this version does not know.
         let payload = Data(#"{"formatVersion":1,"node":"Z","writtenAtMillis":0,"state":{"fields":{"appearance":{"vector":{}}}}}"#.utf8)
         await fleet.cloud.store(for: "A").setData(payload, forKey: key)
-        let report = try await fleet.engine("A").pull()
+        let engine = try fleet.engine("A")
+        try await engine.set(.bool(true), for: appearance)
+        _ = try await engine.push()
+        // Z's shard is long stale and A's is fresh, so only "unreadable" keeps Z from retirement.
+        try fleet.clock("A").advance(by: 1_000_000)
+        _ = try await engine.push()
+        let report = await engine.pull()
         XCTAssertEqual(report.events, [.unreadableShard(key: key, reason: .corrupt)])
-        XCTAssertEqual(report.shardsMerged, 0)
+        XCTAssertEqual(report.shardsMerged, 1, "only A's own shard is merged")
         let server = await fleet.cloud.serverSnapshot()
         XCTAssertEqual(server[key], payload)
     }

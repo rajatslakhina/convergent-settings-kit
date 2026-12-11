@@ -100,9 +100,20 @@ final class CounterAndSetTests: XCTestCase {
 
     func testDecrementByInt64MinDoesNotTrap() {
         let counter = PNCounter().adding(.min, by: nodeID("A"))
-        // Each direction's total is clamped into Int64 before subtracting, so the floor is -Int64.max.
-        XCTAssertEqual(counter.value, -Int64.max)
-        XCTAssertEqual(counter.adding(.min, by: nodeID("A")).value, -Int64.max)
+        // A decrement of 2^63 is exactly Int64.min; a second one saturates there.
+        XCTAssertEqual(counter.value, .min)
+        XCTAssertEqual(counter.adding(.min, by: nodeID("A")).value, .min)
+        XCTAssertEqual(counter.adding(-1, by: nodeID("A")).value, .min)
+    }
+
+    func testLargeIncrementsAndDecrementsCancelExactly() {
+        let counter = PNCounter()
+            .adding(.max, by: nodeID("A"))
+            .adding(.max, by: nodeID("B"))
+            .adding(.min, by: nodeID("C"))
+        // Up = 2 * (2^63 - 1), down = 2^63: the true value is 2^63 - 2, which fits in Int64.
+        XCTAssertEqual(counter.value, Int64.max - 1)
+        XCTAssertEqual(PNCounter().adding(5, by: nodeID("A")).adding(-7, by: nodeID("B")).value, -2)
     }
 
     func testCounterValueSaturatesAcrossManyNodes() {

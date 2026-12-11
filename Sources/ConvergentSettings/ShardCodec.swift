@@ -52,7 +52,8 @@ public enum ShardCodec {
     }
 
     /// Decodes the shard stored under `key`. A shard whose embedded node differs from the node
-    /// named by its key is treated as corrupt: one install must not be able to speak for another.
+    /// named by its key is treated as corrupt, so a mislabelled shard is never merged under the
+    /// wrong identity. This catches mix-ups, not a malicious writer (see the README's *Honest limits*).
     public static func decode(_ data: Data, key: String) -> Decoded {
         struct Probe: Decodable { let formatVersion: Int }
         let decoder = JSONDecoder()
